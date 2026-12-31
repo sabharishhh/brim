@@ -111,7 +111,7 @@ struct UninstallPanel: View {
     private var content: some View {
         switch model.phase {
         case .preparing:
-            SkeletonRows(count: 5, showsTick: false)
+            SkeletonRows(count: 5, showsTick: false, label: "Preparing removal")
                 .padding(.horizontal, 8)
 
         case let .failed(reason):

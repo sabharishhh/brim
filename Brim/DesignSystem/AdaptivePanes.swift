@@ -26,19 +26,12 @@ struct AdaptivePanes<Collection: View, Detail: View>: View {
 
     var body: some View {
         ZStack(alignment: .trailing) {
-            // No minimum on the list: the container must take the width it is offered
-            // to notice the window has become too narrow. The threshold below keeps the
-            // list at least 440 points wide beside the pane.
-            HStack(spacing: 0) {
-                collection()
-                    .frame(maxWidth: .infinity)
-                if !isNarrow {
-                    detail()
-                        .frame(width: detailWidth)
-                }
-            }
-            if isNarrow, hasDetail {
-                floating
+            collection()
+                .frame(minWidth: 0, maxWidth: .infinity)
+                .padding(.trailing, isNarrow ? 0 : detailWidth)
+            // Keep the review and its running task alive across width changes.
+            if !isNarrow || hasDetail {
+                pane
                     .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
             }
         }
@@ -47,24 +40,26 @@ struct AdaptivePanes<Collection: View, Detail: View>: View {
         .animation(Motion.resolved(Motion.openEvidence, reduceMotion: reduceMotion), value: isNarrow && hasDetail)
     }
 
-    private var floating: some View {
+    private var pane: some View {
         detail()
-            .frame(width: min(detailWidth, max(width - 48, 280)))
+            .frame(width: isNarrow ? min(detailWidth, max(width - 48, 280)) : detailWidth)
             .frame(maxHeight: .infinity)
-            .background(Palette.canvas)
+            .background(isNarrow ? Palette.canvas : Color.clear)
             .overlay(alignment: .leading) {
-                Rectangle().fill(Palette.well).frame(width: 1)
+                if isNarrow {
+                    Rectangle().fill(Palette.well).frame(width: 1)
+                }
             }
-            .shadow(color: .black.opacity(0.35), radius: 18, x: -6)
+            .shadow(color: isNarrow ? .black.opacity(0.35) : .clear, radius: 18, x: -6)
             .overlay(alignment: .topTrailing) {
-                if !isReviewing {
+                if isNarrow, !isReviewing {
                     RowAction(symbol: "xmark", help: "Close", action: close)
                         .padding(.top, 14)
                         .padding(.trailing, 14)
                 }
             }
             .onKeyPress(.escape) {
-                guard !isReviewing else { return .ignored }
+                guard isNarrow, !isReviewing else { return .ignored }
                 close()
                 return .handled
             }

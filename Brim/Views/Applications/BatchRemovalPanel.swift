@@ -16,13 +16,14 @@ struct BatchRemovalPanel: View {
     let onClose: () -> Void
 
     @StateObject private var model = BatchRemovalModel()
+    @State private var started = false
 
     var body: some View {
         // Regions told apart by space, never by a rule, as in the single review.
         VStack(spacing: 0) {
             header
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 10) {
                     ForEach(model.entries) { entry in
                         BatchEntryRow(app: entry.app, removal: entry.removal)
                     }
@@ -37,14 +38,24 @@ struct BatchRemovalPanel: View {
             }
             footer
         }
-        .task { await model.prepare(apps, service: service) }
+        .task {
+            started = true
+            guard !model.isFinished, model.entries.isEmpty || model.preparedCount < model.entries.count else { return }
+            await model.prepare(apps, service: service)
+        }
+        .onKeyPress(.escape) {
+            guard !model.isRemoving else { return .ignored }
+            onClose()
+            return .handled
+        }
     }
 
     private var header: some View {
         // The title alone on its line; how much goes is said beside the
         // button that removes it.
         HStack(alignment: .center) {
-            Text("Remove \(model.entries.count) Apps")
+            let count = started ? model.entries.count : apps.count
+            Text(count == 1 ? "Review 1 App" : "Review \(count) Apps")
                 .font(.brimPageTitle)
                 .foregroundStyle(Palette.ink)
                 .accessibilityAddTraits(.isHeader)
@@ -71,23 +82,37 @@ struct BatchRemovalPanel: View {
 
     private var footer: some View {
         VStack(spacing: 10) {
-            Text(model.isPreparing ? "Checking" : model.isFinished ? outcome : ByteText.short(model.totalBytes))
-                .font(.brimFacts)
-                .monospacedDigit()
-                .foregroundStyle(Palette.inkSecondary)
-            if model.isFinished {
+            if !started {
+                ProgressView().controlSize(.small).appearsAfterBriefWait()
+            } else if model.isPreparing || model.isRemoving {
+                let completed = model.isPreparing ? model.preparedCount : model.processedCount
+                let total = model.isPreparing ? model.entries.count : model.plannedCount
+                let action = model.isPreparing ? "Checking" : "Removing"
+                ProgressView(value: Double(completed), total: Double(max(1, total))) {
+                    Text("\(action) \(min(completed + 1, total)) of \(total)")
+                        .font(.brimFacts)
+                        .monospacedDigit()
+                }
+                .progressViewStyle(.linear)
+            } else if model.isFinished {
+                Text(outcome).font(.brimFacts).foregroundStyle(Palette.inkSecondary)
                 Button("Done", action: onFinished)
                     .capsuleAction(prominent: true)
                     .keyboardShortcut(.defaultAction)
+            } else if model.ready.isEmpty {
+                Text("No apps are ready to remove").font(.brimFacts)
+                Button("Close", action: onClose).capsuleAction()
             } else {
-                Button(model.isRemoving ? "Removing" : "Remove \(model.ready.count) Apps") {
+                Text(ByteText.short(model.totalBytes) + " estimated")
+                    .font(.brimFacts)
+                    .foregroundStyle(Palette.inkSecondary)
+                Button(model.ready.count == 1 ? "Remove 1 App" : "Remove \(model.ready.count) Apps") {
                     Task {
                         await model.removeAll(requesterIdentity: NSUserName())
                         onRemoved()
                     }
                 }
                 .capsuleAction(prominent: true)
-                .disabled(model.isPreparing || model.isRemoving || model.ready.isEmpty)
             }
         }
         .controlSize(.large)
@@ -158,6 +183,7 @@ private struct BatchEntryRow: View {
         case .preparing: return "Checking"
         case .ready:
             guard let plan = removal.plan else { return "Checking" }
+            guard removal.canAuthorize else { return "Nothing to remove" }
             let steps = removal.removalSteps.count
             let count = steps == 1 ? "1 item" : "\(steps) items"
             return count + " · " + ByteText.short(plan.expectedTotalBytes) + " estimated"
