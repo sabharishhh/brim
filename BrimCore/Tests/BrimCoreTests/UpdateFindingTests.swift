@@ -287,3 +287,30 @@ final class UpdateFindingTests: XCTestCase {
                                     url: url, bundleSizeBytes: 1, isSystemProtected: false)
     }
 }
+
+extension UpdateFindingTests {
+    func testOnlyWholeBundleIdentifierPrefixesExcludeChildren() throws {
+        let child = try app("Child", "com.example.demo.child", "1")
+        XCTAssertNil(UpdateFinder.candidate(child, among: ["com.example.demo"]))
+        XCTAssertNotNil(UpdateFinder.candidate(child, among: ["com.example.dem", "com.example.demo.child"]))
+    }
+
+    func testAnAnsweredSparkleFeedSkipsElectron() async throws {
+        let demo = try app("Demo", "com.example.demo", "2.1", info: [
+            "SUFeedURL": "https://example.com/appcast.xml", "CFBundleVersion": "209"
+        ])
+        let resources = demo.url.appendingPathComponent("Contents/Resources")
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        try Data("provider: github\nowner: example\nrepo: demo".utf8)
+            .write(to: resources.appendingPathComponent("app-update.yml"))
+        let feed = Data(appcast.utf8)
+        let finder = UpdateFinder(fetch: { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.absoluteString, "https://example.com/appcast.xml")
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+            return try (feed, XCTUnwrap(response))
+        }, catalogueDirectory: folder, platform: sequoia, installedCasks: [])
+        let result = await finder.check([demo])
+        XCTAssertEqual(result.updates.first?.latestBuild, "210")
+    }
+}

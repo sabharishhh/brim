@@ -75,7 +75,9 @@ public actor ApplicationInventory {
         developers: inout DeveloperNames
     ) {
         let bundleID = application.identity.bundleID
-        application.category = Self.infoValue("LSApplicationCategoryType", in: resolved)
+        let info = Self.bundleInfo(in: resolved)
+        application.category = info?["LSApplicationCategoryType"] as? String
+        application.buildVersion = info?["CFBundleVersion"] as? String
         application.source = ApplicationFacts.source(
             bundleID: bundleID, path: resolved.path,
             hasAppStoreReceipt: FileManager.default.fileExists(
@@ -93,12 +95,12 @@ public actor ApplicationInventory {
         }
     }
 
-    private static func infoValue(_ key: String, in bundle: URL) -> String? {
+    private static func bundleInfo(in bundle: URL) -> [String: Any]? {
         let plist = bundle.appendingPathComponent("Contents/Info.plist")
         guard let data = try? Data(contentsOf: plist),
               let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         else { return nil }
-        return values[key] as? String
+        return values
     }
 
     /// An application to describe, with whether it can be removed on its

@@ -239,7 +239,7 @@ struct ContentView: View {
         ToolbarSpacer(.flexible)
         ToolbarItem(placement: .primaryAction) {
             CheckAgainButton(
-                activity: models.activity, destination: shell.selection, lens: shell.appsLens,
+                activity: models.activity, updates: models.updates, destination: shell.selection, lens: shell.appsLens,
                 presses: shell.checkRequests, check: { shell.requestCheck() }, stop: models.developer.cancelScan
             )
         }

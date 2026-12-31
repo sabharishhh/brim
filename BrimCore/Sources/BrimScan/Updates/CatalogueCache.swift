@@ -25,6 +25,30 @@ actor CatalogueCache {
         return await task.value
     }
 
+    private var byName: [String: [CatalogCask]]?
+    private var byToken: [String: CatalogCask]?
+
+    func match(fileName: String, bundleID: String?) async -> CatalogCask? {
+        if byName == nil, let entries = await casks(), byName == nil {
+            var index: [String: [CatalogCask]] = [:]
+            for entry in entries {
+                for name in entry.appNames {
+                    index[name, default: []].append(entry)
+                }
+            }
+            byName = index
+        }
+        guard let named = byName?[fileName.lowercased()] else { return nil }
+        return HomebrewCatalog.match(fileName: fileName, bundleID: bundleID, in: named)
+    }
+
+    func cask(token: String) async -> CatalogCask? {
+        if byToken == nil, let entries = await casks(), byToken == nil {
+            byToken = Dictionary(entries.map { ($0.token, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        return byToken?[token]
+    }
+
     private func load() async -> [CatalogCask]? {
         let file = directory.appendingPathComponent("cask.json")
         let tag = directory.appendingPathComponent("cask.etag")

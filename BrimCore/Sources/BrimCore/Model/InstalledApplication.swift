@@ -14,6 +14,8 @@ public struct InstalledApplication: Codable, Equatable, Sendable, Identifiable {
 
     /// `LSApplicationCategoryType`, as the bundle declares it.
     public var category: String?
+    /// CFBundleVersion can change without a new marketing version.
+    public var buildVersion: String?
     /// How the app came to be here. Nil when it was never worked out.
     public var source: ApplicationSource?
     /// The organisation that signed it, in words: "Adobe Inc.", "Apple".

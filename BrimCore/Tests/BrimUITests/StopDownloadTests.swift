@@ -14,6 +14,15 @@ import Testing
         download: UpdateDownload(url: URL(string: "https://example.com/Demo.zip")!, bytes: 100, integrity: .none)
     )
 
+    @Test func removedAppCannotStartAStaleDownload() async {
+        let model = UpdatesModel()
+        let service = SlowDownload(installing: false, stillOpen: true)
+        await model.load(service: service)
+        model.reconcile(with: [])
+        await model.install(update, service: service)
+        #expect(model.states.isEmpty)
+    }
+
     private func waitFor(_ condition: @MainActor () -> Bool) async {
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while !condition(), ContinuousClock.now < deadline {
@@ -45,6 +54,10 @@ import Testing
         let installing = Task { await model.install(update, service: service) }
         await waitFor { model.states[update.id] == .installing }
         model.cancelDownload(of: update)
+        await model.load(service: service)
+        model.clearState(of: update)
+        #expect(model.isInstalling)
+        #expect(await service.checks == 1)
         await service.finish()
         await installing.value
         #expect(model.states[update.id] == .updated("1.1"))
@@ -79,8 +92,11 @@ private actor SlowDownload: BrimServiceProtocol {
         release = nil
     }
 
+    private(set) var checks = 0
+
     func checkForUpdates() async -> UpdateCheck {
-        UpdateCheck(updates: [AppUpdate(
+        checks += 1
+        return UpdateCheck(updates: [AppUpdate(
             bundleID: "com.example.demo", name: "Demo", appURL: URL(fileURLWithPath: "/Applications/Demo.app"),
             installedVersion: "1.0", latestVersion: "1.1", origin: .sparkle(feed: "https://example.com/appcast.xml"),
             route: .replace,

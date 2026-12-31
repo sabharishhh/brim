@@ -34,13 +34,7 @@ struct UpdatesView: View {
         .toolbar { updateAll }
         .focusedSceneValue(\.pageActions, model.installableHere.count > 1 && !model.isInstalling && !model.isChecking
             ? [FocusedAction(name: "Update All") { _ in Task { await model.installAll(service: service) } }] : [])
-        .task {
-            // The model loads during the check, so release notes are read without a
-            // second wait.
-            async let warm: Void = intelligence?.prewarm(for: .releaseNotes) ?? ()
-            await model.load(service: service)
-            await warm
-        }
+        .task { await model.load(service: service) }
     }
 
     // MARK: - Header
@@ -64,33 +58,39 @@ struct UpdatesView: View {
         if let pending = model.pending, !pending.isEmpty {
             sections.append(ItemGroup(id: "available", title: "Available", items: pending.map(Entry.available)))
         }
-        if !model.recent.isEmpty {
-            sections.append(ItemGroup(id: "recent", title: "Updated recently", items: model.recent.map(Entry.recent)))
+        let handedOff = model.awaitingInstaller
+        if !handedOff.isEmpty {
+            sections.append(ItemGroup(id: "installer", title: "In Installer", items: handedOff.map(Entry.available)))
+        }
+        let recent = model.recent
+        if !recent.isEmpty {
+            sections.append(ItemGroup(id: "recent", title: "Updated recently", items: recent.map(Entry.recent)))
         }
         return sections
     }
 
     @ViewBuilder
     private var content: some View {
+        let sections = sections
         if model.check == nil {
-            if model.isChecking {
-                SkeletonRows(showsTick: false)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
-                    .frame(maxHeight: .infinity, alignment: .top)
-            } else {
-                EmptyState(symbol: "arrow.down.circle", title: "Not checked", message: "Check Again looks for updates.")
-            }
+            SkeletonRows(showsTick: false, label: "Checking for updates")
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .frame(maxHeight: .infinity, alignment: .top)
         } else if sections.isEmpty {
-            if let check = model.check, check.checked == 0, !check.unchecked.isEmpty {
-                EmptyState(symbol: "questionmark.circle", title: "Couldn't check for updates",
-                           message: "Check Again retries the update sources.")
+            if model.isChecking {
+                ProgressView("Checking for updates")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let check = model.check, check.checked == 0 {
+                let reason = check.unchecked.isEmpty ? "No eligible apps found." : "Update sources did not respond."
+                EmptyState(symbol: "questionmark.circle", title: "No apps could be checked", message: reason,
+                           actionTitle: "Check Again", action: { Task { await model.load(service: service) } })
             } else {
-                EmptyState(symbol: "checkmark.circle", title: "0 updates available",
-                           message: "Every app Brim checked is up to date.")
+                EmptyState(symbol: "checkmark.circle", title: "Checked apps are up to date",
+                           message: "No updates are available from the sources that responded.")
             }
         } else {
-            if model.pending?.isEmpty == true, let check = model.check {
+            if !model.isChecking, sections.first?.id == "recent", let check = model.check {
                 upToDate(check)
             }
             GroupedStacks(
@@ -162,10 +162,17 @@ struct UpdatesView: View {
         case .failed: return "Update failed"
         case .notAllowed: return "Needs App Management"
         default:
-            let versions = "\(update.installedVersion) → \(update.latestVersion)"
+            let versions = Self.versions(update)
             guard let bytes = update.download?.bytes, bytes > 0 else { return versions }
             return versions + " · " + ByteText.short(bytes)
         }
+    }
+
+    private static func versions(_ update: AppUpdate) -> String {
+        if update.installedVersion == update.latestVersion, let build = update.latestBuild {
+            return "\(update.latestVersion) · Build \(build)"
+        }
+        return "\(update.installedVersion) → \(update.latestVersion)"
     }
 
     static let appManagementSettings =
@@ -255,7 +262,9 @@ struct UpdatesView: View {
             NSWorkspace.shared.open(url)
         }
     }
+}
 
+extension UpdatesView {
     // MARK: - Footer
 
     @ViewBuilder
@@ -284,19 +293,23 @@ struct UpdatesView: View {
     }
 
     private func unchecked(_ apps: [UncheckedApp]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(apps) { app in
-                HStack(spacing: 10) {
-                    BrimIcon(source: .bundle(app.appURL), size: 20)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(app.name).font(.brimRowTitle).foregroundStyle(Palette.ink)
-                        Text(app.reason).font(.caption).foregroundStyle(Palette.inkSecondary)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                ForEach(apps) { app in
+                    HStack(spacing: 10) {
+                        BrimIcon(source: .bundle(app.appURL), size: 20)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.name).font(.brimRowTitle)
+                            Text(app.reason).font(.caption).foregroundStyle(Palette.inkSecondary)
+                        }
                     }
+                    .accessibilityElement(children: .combine)
                 }
             }
+            .padding(14)
         }
-        .padding(14)
-        .frame(width: 280, alignment: .leading)
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(width: 300, height: min(360, 28 + CGFloat(apps.count) * 52))
     }
 }
 

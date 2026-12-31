@@ -31,6 +31,7 @@ public final class BrimReleaseCheck: ObservableObject {
     /// The latest release's JSON, or nil when nothing has been published.
     public typealias Fetch = @Sendable (URL) async throws -> Data?
 
+    private var inFlight: Task<Answer, Never>?
     private let current: String
     private let fetch: Fetch
     private let defaults: UserDefaults
@@ -57,13 +58,29 @@ public final class BrimReleaseCheck: ObservableObject {
 
     @discardableResult
     public func check(now: Date = Date()) async -> Answer {
+        if let inFlight {
+            return await inFlight.value
+        }
         isChecking = true
-        defer { isChecking = false }
+        let task = Task { await readRelease(now: now) }
+        inFlight = task
+        defer {
+            isChecking = false
+            inFlight = nil
+        }
+        return await task.value
+    }
+
+    private func readRelease(now: Date) async -> Answer {
         let answer: Data?
         do { answer = try await fetch(Self.latestURL) } catch { return .unreachable }
+        // Only a confirmed result starts the daily interval.
+        let release = answer.flatMap(Self.release)
+        if answer != nil, release == nil {
+            return .unreachable
+        }
         defaults.set(now, forKey: Self.lastCheckKey)
-        // No release yet is an answer: nothing newer exists.
-        guard let data = answer, let release = Self.release(from: data) else {
+        guard let release else {
             available = nil
             return .current(current)
         }
