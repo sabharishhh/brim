@@ -45,8 +45,8 @@ struct ApplicationsView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) { ShellOverlay(tray: nil) }
             // Held still while a review is open, and dimmed a little so the
             // review reads as the focus.
-            .opacity(review == nil ? 1 : 0.55)
-            .allowsHitTesting(review == nil)
+            .opacity(review == nil && batch == nil ? 1 : 0.55)
+            .disabled(review != nil || batch != nil)
         } detail: {
             inspector
         }
@@ -132,24 +132,29 @@ struct ApplicationsView: View {
 
     @ViewBuilder
     private var content: some View {
-        if model.applications.isEmpty, model.isLoading {
-            SkeletonRows(showsTick: false)
+        let awaitingFirstList = model.listedAt == nil && model.errorMessage == nil
+        if model.applications.isEmpty, awaitingFirstList || model.isLoading {
+            SkeletonRows(showsTick: false, label: "Loading apps")
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
                 .frame(maxHeight: .infinity, alignment: .top)
         } else if let error = model.errorMessage, model.applications.isEmpty {
             EmptyState.couldNotRead(error) { Task { await model.load(service: service) } }
-        } else if model.visibleApplications.isEmpty, !model.searchText.isEmpty {
-            // A blank list after a search read as the list failing to load.
-            EmptyState(symbol: "magnifyingglass", title: "No matches",
-                       message: "No installed app matches \"\(model.searchText)\"")
+        } else if model.applications.isEmpty {
+            EmptyState(symbol: "square.grid.2x2", title: "No apps found",
+                       message: "Brim found no apps in the Applications folders.",
+                       actionTitle: "Check Again", action: { Task { await model.load(service: service) } })
+        } else if model.visibleApplications.isEmpty {
+            EmptyState(symbol: "magnifyingglass", title: "No matching apps",
+                       message: "Search by app name, developer or bundle identifier.",
+                       actionTitle: "Clear Search", action: { model.searchText = "" })
         } else {
             Group {
                 if asTable {
                     AppTable(model: model, opened: opened)
                 } else {
                     AppStacks(
-                        model: model, groups: AppGrouper().groups(model.visibleApplications, by: grouping),
+                        model: model, groups: model.groups(by: grouping),
                         opened: opened, remove: { review = AppReview(app: removalTarget($0)) }
                     )
                     // A new grouping is a new order to hold.
@@ -268,7 +273,7 @@ private struct MarkedApps: View {
                 .font(.brimFacts)
                 .monospacedDigit()
                 .foregroundStyle(Palette.inkSecondary)
-            Button(apps.count == 1 ? "Review" : "Remove \(apps.count) Apps", action: review)
+            Button(apps.count == 1 ? "Review" : "Review \(apps.count) Apps", action: review)
                 .capsuleAction(prominent: true)
                 .controlSize(.large)
         }

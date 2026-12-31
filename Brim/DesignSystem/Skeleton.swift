@@ -36,7 +36,7 @@ private struct Shimmer: ViewModifier {
     func body(content: Content) -> some View {
         content.overlay {
             if !reduceMotion {
-                TimelineView(.animation) { context in
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
                     let period = 1.6
                     let phase = context.date.timeIntervalSinceReferenceDate
                         .truncatingRemainder(dividingBy: period) / period
@@ -72,8 +72,17 @@ struct SkeletonBar: View {
 struct SkeletonRows: View {
     var count = 7
     var showsTick = true
+    var label = "Checking"
 
     var body: some View {
+        rows
+            .shimmer()
+            .appearsAfterBriefWait()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+    }
+
+    var rows: some View {
         VStack(spacing: 0) {
             ForEach(0 ..< count, id: \.self) { index in
                 HStack(spacing: 12) {
@@ -87,17 +96,14 @@ struct SkeletonRows: View {
                         SkeletonBar(width: [150, 120, 170, 110, 140, 160, 125][index % 7])
                         SkeletonBar(width: [90, 110, 80, 100, 70, 95, 85][index % 7], height: 7)
                     }
-                    Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .clipped()
                     SkeletonBar(width: 54)
                 }
                 .padding(.horizontal, 12)
                 .frame(height: Metrics.rowHeight)
             }
         }
-        .shimmer()
-        .appearsAfterBriefWait()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Checking")
     }
 }
 

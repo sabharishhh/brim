@@ -58,6 +58,30 @@ final class BrimReleaseTests: XCTestCase {
         XCTAssertNil(release.available)
     }
 
+    func testMalformedReleaseCanBeRetriedImmediately() async throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "release-\(UUID().uuidString)"))
+        let release = BrimReleaseCheck(current: "1.0", defaults: defaults) { _ in Data("invalid".utf8) }
+        let answer = await release.check()
+        XCTAssertEqual(answer, .unreachable)
+        XCTAssertNil(defaults.object(forKey: "brimRelease.lastCheck"))
+    }
+
+    func testSimultaneousReleaseChecksShareOneRequest() async throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "release-\(UUID().uuidString)"))
+        let calls = Counter()
+        let release = BrimReleaseCheck(current: "1.0", defaults: defaults) { _ in
+            await calls.bump()
+            try await Task.sleep(for: .milliseconds(30))
+            return nil
+        }
+        async let first = release.check()
+        async let second = release.check()
+        let answers = await [first, second]
+        XCTAssertEqual(answers, [.current("1.0"), .current("1.0")])
+        let count = await calls.value
+        XCTAssertEqual(count, 1)
+    }
+
     func testTheLaunchCheckRunsAtMostOnceADay() async throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "release-\(UUID().uuidString)"))
         let calls = Counter()

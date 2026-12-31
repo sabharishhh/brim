@@ -63,8 +63,9 @@ public struct UpdateFinder: Sendable {
 
     public func check(_ applications: [InstalledApplication], now: Date = Date()) async -> UpdateCheck {
         let catalogue = CatalogueCache(directory: catalogueDirectory, fetch: fetch)
+        let identifiers = Set(applications.compactMap { $0.identity.bundleID?.lowercased() })
         let candidates = applications.compactMap { application in
-            Self.candidate(application, among: applications)
+            Self.candidate(application, among: identifiers)
         }
         let storeBundles = candidates.filter(\.hasReceipt).compactMap(\.bundleID)
         let listings = await storeListings(storeBundles)
@@ -114,14 +115,14 @@ public struct UpdateFinder: Sendable {
 
     /// Apps something can update. Not macOS's own, an app inside another, a web
     /// app shim, Setapp's catalogue, or a bundle with no version.
-    static func candidate(_ application: InstalledApplication, among all: [InstalledApplication]) -> Candidate? {
+    static func candidate(_ application: InstalledApplication, among identifiers: Set<String>) -> Candidate? {
+        guard !application.isSystemProtected, application.enclosingApp == nil else { return nil }
         let contents = application.url.appendingPathComponent("Contents")
         let plist = NSDictionary(contentsOf: contents.appendingPathComponent("Info.plist")) as? [String: Any] ?? [:]
         let bundleID = plist["CFBundleIdentifier"] as? String
         let hasReceipt = FileManager.default
             .fileExists(atPath: contents.appendingPathComponent("_MASReceipt/receipt").path)
-        guard !application.isSystemProtected, application.enclosingApp == nil,
-              let version = plist["CFBundleShortVersionString"] as? String ?? plist["CFBundleVersion"] as? String,
+        guard let version = plist["CFBundleShortVersionString"] as? String ?? plist["CFBundleVersion"] as? String,
               !version.isEmpty
         else { return nil }
         if let bundleID {
@@ -132,11 +133,10 @@ public struct UpdateFinder: Sendable {
             if lowered.hasSuffix("-setapp") {
                 return nil
             }
-            if all.contains(where: { other in
-                guard let theirs = other.identity.bundleID?.lowercased(), theirs != lowered else { return false }
-                return lowered.hasPrefix(theirs + ".")
-            }) {
-                return nil
+            for dot in lowered.indices where lowered[dot] == "." {
+                if identifiers.contains(String(lowered[..<dot])) {
+                    return nil
+                }
             }
         }
         var info: [String: String] = [:]
@@ -171,7 +171,9 @@ extension UpdateFinder {
         if let cask, case let answer = await homebrew(candidate, cask: cask, catalogue: catalogue), !answer.isSilent {
             return answer
         }
-        for answer in await [sparkle(candidate), electron(candidate)] where !answer.isSilent {
+        let primary = await sparkle(candidate)
+        let answer = primary.isSilent ? await electron(candidate) : primary
+        if !answer.isSilent {
             // A cask from a third-party tap is not in the public catalogue, so the
             // app's own feed says what is new and Homebrew still installs it.
             guard let cask, case let .update(update) = answer else { return answer }
@@ -225,8 +227,13 @@ extension UpdateFinder {
         guard let item = SparkleAppcast.best(in: SparkleAppcast.items(in: data), for: platform),
               let display = item.displayVersion
         else { return .noAnswer }
-        let newer = item.version.map { build in candidate.build.map { VersionOrder.isNewer(build, than: $0) } ?? false }
-            ?? VersionOrder.isNewer(display, than: candidate.version)
+        let newer: Bool
+        if let build = item.version, let installed = candidate.build {
+            newer = VersionOrder.isNewer(build, than: installed)
+        } else {
+            guard let release = item.shortVersion else { return .noAnswer }
+            newer = VersionOrder.isNewer(release, than: candidate.version)
+        }
         guard newer, let bundleID = candidate.bundleID else { return .current }
 
         var download: UpdateDownload?
@@ -287,15 +294,14 @@ extension UpdateFinder {
     }
 
     private func catalogueAnswer(_ candidate: Candidate, catalogue: CatalogueCache) async -> Answer {
-        guard let casks = await catalogue.casks(),
-              let cask = HomebrewCatalog.match(fileName: candidate.url.lastPathComponent,
-                                               bundleID: candidate.bundleID, in: casks)
+        guard let cask = await catalogue.match(fileName: candidate.url.lastPathComponent,
+                                               bundleID: candidate.bundleID)
         else { return .noAnswer }
         return update(candidate, from: cask, origin: .catalog(cask: cask.token))
     }
 
     private func homebrew(_ candidate: Candidate, cask token: String, catalogue: CatalogueCache) async -> Answer {
-        guard let casks = await catalogue.casks(), let cask = casks.first(where: { $0.token == token }) else {
+        guard let cask = await catalogue.cask(token: token) else {
             return .noAnswer
         }
         return update(candidate, from: cask, origin: .homebrew(cask: token))

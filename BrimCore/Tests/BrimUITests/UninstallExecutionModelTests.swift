@@ -153,6 +153,9 @@ final class UninstallExecutionModelTests: XCTestCase {
 
         XCTAssertEqual(model.phase, .ready)
         XCTAssertFalse(model.canAuthorize, "Nothing to remove means nothing to approve")
+        await model.authorize(requesterIdentity: "tester")
+        let approvals = await stub.approvals
+        XCTAssertEqual(approvals, 0)
     }
 }
 
@@ -227,6 +230,17 @@ final class BatchRemovalModelTests: XCTestCase {
                              bundleSizeBytes: 1, isSystemProtected: protected)
     }
 
+    func testEmptyBatchPlansAreNeverApproved() async {
+        let stub = UninstallStub(plan: makePlan([]))
+        let model = BatchRemovalModel()
+        await model.prepare([app("Empty", "com.t.empty")], service: stub)
+        XCTAssertTrue(model.ready.isEmpty)
+        await model.removeAll(requesterIdentity: "tester")
+        let approvals = await stub.approvals
+        XCTAssertEqual(approvals, 0)
+        XCTAssertFalse(model.isFinished)
+    }
+
     func testEachAppIsItsOwnPlanAndAFailureStopsOnlyItself() async {
         let stub = BatchStub()
         let model = BatchRemovalModel()
@@ -239,6 +253,8 @@ final class BatchRemovalModelTests: XCTestCase {
         await model.removeAll(requesterIdentity: "tester")
         let applied = await stub.appliedNames()
         XCTAssertEqual(applied, ["Alpha", "Beta"])
+        XCTAssertEqual(model.preparedCount, 3)
+        XCTAssertEqual(model.processedCount, 2)
         XCTAssertTrue(model.isFinished)
         XCTAssertTrue(model.entries.filter { $0.app.name != "Bad" }.allSatisfy {
             if case .verified = $0.removal.phase {

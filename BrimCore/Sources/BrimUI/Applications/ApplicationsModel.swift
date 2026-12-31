@@ -31,9 +31,17 @@ extension EvidenceTier {
 /// cache with window-scoped read-ahead.
 @MainActor
 public final class ApplicationsModel: ObservableObject {
-    @Published public private(set) var applications: [InstalledApplication] = []
+    @Published public private(set) var applications: [InstalledApplication] = [] {
+        didSet {
+            searchIndex = nil
+            updateResults()
+        }
+    }
+
     @Published public private(set) var isLoading = false
-    @Published public var searchText = ""
+    @Published public var searchText = "" {
+        didSet { updateResults() }
+    }
 
     @Published public private(set) var selected: InstalledApplication?
     /// Apps marked with Command-click for one review together. Empty, or at
@@ -69,14 +77,9 @@ public final class ApplicationsModel: ObservableObject {
 
     deinit { inspectionTask?.cancel() }
 
-    public var visibleApplications: [InstalledApplication] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return applications }
-        return applications.filter {
-            $0.name.localizedCaseInsensitiveContains(query)
-                || ($0.identity.bundleID?.localizedCaseInsensitiveContains(query) ?? false)
-        }
-    }
+    private var searchIndex: [String]?
+    private var matches: [InstalledApplication]?
+    private var grouped: GroupedApps?
 
     /// Apps installed within five days, newest first. A reinstall gets its
     /// latest date from the snapshot history.
@@ -103,8 +106,8 @@ public final class ApplicationsModel: ObservableObject {
         await load(service: service)
     }
 
-    /// Recent apps get a complete review first; remaining apps get discovery
-    /// only. One utility-priority read at a time avoids competing disk scans.
+    /// Limit read-ahead to half the inspection cache so foreground reads
+    /// have room. Only the first eight also get a removal review.
     /// The window owns cancellation, and the service owns bounded memory.
     public func preload(service: any BrimServiceProtocol) async {
         guard listedAt != nil else { return }
@@ -123,7 +126,7 @@ public final class ApplicationsModel: ObservableObject {
             }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
-        for (index, application) in candidates.enumerated() {
+        for (index, application) in candidates.prefix(32).enumerated() {
             guard !Task.isCancelled else { return }
             await service.preloadApplication(identity: application.identity, includeReview: index < 8)
             await Task.yield()
@@ -164,15 +167,27 @@ public final class ApplicationsModel: ObservableObject {
             listedAt = Date()
             cache?.save(found)
             errorMessage = nil
-            // A selection whose app is gone is cleared, so the inspector does not keep
-            // offering its old footprint.
-            let listed = Set(found.map(\.id))
-            marked.removeAll { !listed.contains($0.id) }
-            if let selected, !listed.contains(selected.id) {
-                inspectionTask?.cancel()
-                self.selected = nil
-                footprint = nil
-                isInspecting = false
+            let byPath = Dictionary(found.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let refreshed = marked.compactMap { old -> InstalledApplication? in
+                guard let app = byPath[old.id], !app.isSystemProtected,
+                      app.identity.bundleID == old.identity.bundleID else { return nil }
+                return app
+            }
+            if refreshed != marked {
+                marked = refreshed
+            }
+            if let selected {
+                guard let current = byPath[selected.id], current.identity.bundleID == selected.identity.bundleID else {
+                    inspect(nil)
+                    return
+                }
+                let changed = current.identity != selected.identity || current.buildVersion != selected.buildVersion
+                    || current.isSystemProtected != selected.isSystemProtected
+                if changed || footprint == nil && !isInspecting {
+                    inspect(current)
+                } else if current != selected {
+                    self.selected = current
+                }
             }
         } catch is CancellationError {
             return
@@ -186,14 +201,11 @@ public final class ApplicationsModel: ObservableObject {
     /// row where it is.
     @discardableResult
     public func forgetIfRemoved(_ application: InstalledApplication) -> Bool {
-        guard !FileManager.default.fileExists(atPath: application.url.path) else { return false }
+        guard PathObservation.observe(application.url.path).isAbsent else { return false }
         applications.removeAll { $0.id == application.id }
         marked.removeAll { $0.id == application.id }
         if selected?.id == application.id {
-            inspectionTask?.cancel()
-            selected = nil
-            footprint = nil
-            isInspecting = false
+            inspect(nil)
         }
         return true
     }
@@ -284,6 +296,10 @@ public final class ApplicationsModel: ObservableObject {
     public func select(_ application: InstalledApplication?) {
         marked = []
         isChoosing = false
+        inspect(application)
+    }
+
+    private func inspect(_ application: InstalledApplication?) {
         selected = application
         footprint = nil
         inspectionError = nil
@@ -323,5 +339,55 @@ public final class ApplicationsModel: ObservableObject {
             return "Part of \(host), and removed with it"
         }
         return "macOS protects this application. It is part of the system and cannot be removed."
+    }
+}
+
+extension ApplicationsModel {
+    private struct GroupedApps {
+        let mode: AppGrouping
+        let date: Date
+        let groups: [ItemGroup<InstalledApplication>]
+
+        func isFresh(at now: Date) -> Bool {
+            mode != .lastOpened || now.timeIntervalSince(date) < 60
+        }
+    }
+
+    public var visibleApplications: [InstalledApplication] {
+        matches ?? applications
+    }
+
+    private func folded(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+    }
+
+    private func updateResults() {
+        grouped = nil
+        let terms = folded(searchText).split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !terms.isEmpty else {
+            matches = nil
+            return
+        }
+        if searchIndex == nil {
+            searchIndex = applications.map { app in
+                folded([app.name, app.identity.bundleID ?? "", app.developer ?? ""].joined(separator: "\n"))
+            }
+        }
+        guard let searchIndex else { return }
+        matches = applications.indices.compactMap { index in
+            let fields = searchIndex[index]
+            return terms.allSatisfy { fields.contains($0) } ? applications[index] : nil
+        }
+    }
+
+    /// Inspector changes leave the list order alone. Time-based groups age out
+    /// even when the inventory stays the same.
+    public func groups(by mode: AppGrouping, now: Date = .now) -> [ItemGroup<InstalledApplication>] {
+        if let grouped, grouped.mode == mode, grouped.isFresh(at: now) {
+            return grouped.groups
+        }
+        let groups = AppGrouper(now: now).groups(visibleApplications, by: mode)
+        grouped = GroupedApps(mode: mode, date: now, groups: groups)
+        return groups
     }
 }

@@ -132,6 +132,16 @@ final class ApplicationsModelTests: XCTestCase {
         XCTAssertFalse(model.isInspecting)
     }
 
+    func testReadAheadLeavesRoomForForegroundInspections() async {
+        let stub = AppsStub(apps: (0 ..< 100).map { app("App\($0)") })
+        let model = ApplicationsModel()
+        await model.load(service: stub)
+        await model.preload(service: stub)
+        let calls = await stub.preloadCalls
+        XCTAssertEqual(calls.count, 32)
+        XCTAssertEqual(calls.filter(\.1).count, 8)
+    }
+
     func testLeavingThePreloadScopeDoesNotQueueTheRemainingApps() async {
         let stub = AppsStub(apps: [app("Alpha"), app("Beta"), app("Gamma")])
         let model = ApplicationsModel()
@@ -203,6 +213,40 @@ final class ApplicationsModelTests: XCTestCase {
         model.mark([app("Alpha"), app("Safari", protected: true)])
         XCTAssertTrue(model.marked.isEmpty)
         XCTAssertEqual(model.selected?.name, "Alpha")
+    }
+
+    func testSearchCombinesDeveloperAndNameAndRefreshesGroups() async {
+        var demo = app("Café")
+        demo.developer = "Example Works"
+        let model = ApplicationsModel()
+        await model.load(service: AppsStub(apps: [demo, app("Other")]))
+        model.searchText = "works  CAFE"
+        XCTAssertEqual(model.visibleApplications, [demo])
+        XCTAssertEqual(model.groups(by: .developer).first?.title, "Example Works")
+        demo.developer = "Studio"
+        await model.load(service: AppsStub(apps: [demo]))
+        XCTAssertTrue(model.visibleApplications.isEmpty)
+        XCTAssertTrue(model.groups(by: .developer).isEmpty)
+        model.searchText = ""
+        XCTAssertEqual(model.groups(by: .developer).first?.title, "Studio")
+    }
+
+    func testReloadRefreshesSelectedBuildAndDropsReplacedMarks() async {
+        let model = ApplicationsModel()
+        var demo = app("Demo")
+        let other = app("Other")
+        await model.load(service: AppsStub(apps: [demo, other]))
+        model.select(demo)
+        model.startChoosing()
+        model.toggleChoice(other)
+        demo.buildVersion = "42"
+        await model.load(service: AppsStub(apps: [demo, app("Other", bundleID: "org.example.new")]))
+        XCTAssertEqual(model.selected?.buildVersion, "42")
+        XCTAssertEqual(model.marked, [demo])
+        XCTAssertTrue(model.isChoosing)
+        await model.load(service: AppsStub(apps: [app("Demo", bundleID: "org.example.replacement")]))
+        XCTAssertNil(model.selected)
+        XCTAssertTrue(model.marked.isEmpty)
     }
 
     func testSearchMatchesNameOrBundleIdentifier() async {

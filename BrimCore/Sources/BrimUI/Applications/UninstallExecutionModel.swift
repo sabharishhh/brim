@@ -218,6 +218,7 @@ public final class UninstallExecutionModel: ObservableObject {
     /// names a command rather than paths, so planning it again from its intent
     /// would review something else.
     public func adopt(plan adopted: Plan, service: any BrimServiceProtocol) {
+        preparation += 1
         self.service = service
         baseIntent = adopted.intent
         tickedByHand = []
@@ -253,7 +254,7 @@ public final class UninstallExecutionModel: ObservableObject {
     public func authorize(requesterIdentity: String) async {
         // Not while a new plan is being built: the one on screen no longer
         // matches what the person has ticked.
-        guard let service, let plan, case .ready = phase, !isUpdating else { return }
+        guard canAuthorize, let service, let plan else { return }
 
         phase = .executing
         do {

@@ -32,7 +32,7 @@ public final class WhatsNewModel: ObservableObject {
     public init() {}
 
     public static func key(_ update: AppUpdate) -> String {
-        update.id + "@" + update.latestVersion
+        update.id + "@" + update.latestVersion + "#" + (update.latestBuild ?? "")
     }
 
     public func state(for update: AppUpdate) -> State? {

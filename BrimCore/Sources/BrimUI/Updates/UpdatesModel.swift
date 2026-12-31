@@ -70,16 +70,33 @@ public final class UpdatesModel: ObservableObject {
     /// Called when the app list changes, so an app that updated itself stops
     /// offering the update at once.
     public func reconcile(with applications: [InstalledApplication]) {
+        if isChecking {
+            inventoryDuringCheck = applications
+        }
         let byPath = Dictionary(applications.map { ($0.url.path, $0) }, uniquingKeysWith: { first, _ in first })
         let settled = (check?.updates ?? []).filter { update in
             guard let app = byPath[update.appURL.path] else { return true }
+            let identifier = app.identity.bundleID
+            if let identifier, identifier.caseInsensitiveCompare(update.bundleID) != .orderedSame {
+                return true
+            }
+            if let target = update.latestBuild, let installed = app.buildVersion {
+                return !VersionOrder.isNewer(target, than: installed)
+            }
             guard let version = app.version else { return false }
+            if update.latestBuild != nil, version == update.installedVersion {
+                return false
+            }
             return !VersionOrder.isNewer(update.latestVersion, than: version)
         }
         let ids = Set(settled.map(\.id))
         if ids != settledOnDisk {
             settledOnDisk = ids
         }
+    }
+
+    public var awaitingInstaller: [AppUpdate] {
+        (check?.updates ?? []).filter { !settledOnDisk.contains($0.id) && states[$0.id] == .openedInstaller }
     }
 
     public var count: Int? {
@@ -103,21 +120,29 @@ public final class UpdatesModel: ObservableObject {
     }
 
     private var checkTask: Task<Void, Never>?
+    private var inventoryDuringCheck: [InstalledApplication]?
 
     /// Checks now. Two callers share one check.
     public func load(service: any BrimServiceProtocol) async {
         if let checkTask {
             return await checkTask.value
         }
+        guard !isInstalling else { return }
+        isChecking = true
         let task = Task {
-            isChecking = true
-            defer { isChecking = false }
+            defer {
+                inventoryDuringCheck = nil
+                isChecking = false
+            }
             let result = await service.checkForUpdates()
             guard !Task.isCancelled else { return }
             check = result
-            settledOnDisk = []
-            // A finished update belongs to the list it was finished in.
-            states = states.filter { key, state in state.isBusy && result.updates.contains { $0.id == key } }
+            if let inventoryDuringCheck {
+                reconcile(with: inventoryDuringCheck)
+            } else {
+                settledOnDisk = []
+            }
+            states = [:]
             // One an earlier run did not finish is shown as failed, to retry.
             for update in result.updates where states[update.id] == nil {
                 if let why = result.interrupted[update.appURL.path] {
@@ -135,7 +160,7 @@ public final class UpdatesModel: ObservableObject {
     private var running: [String: Task<UpdateOutcome, Never>] = [:]
 
     public func install(_ update: AppUpdate, service: any BrimServiceProtocol) async {
-        guard states[update.id]?.isBusy != true else { return }
+        guard !isChecking, running[update.id] == nil, pending?.contains(update) == true else { return }
         states[update.id] = update.download == nil ? .installing : .downloading(.started)
         let id = update.id
         let report: @Sendable (DownloadProgress) -> Void = { [weak self] progress in
@@ -176,13 +201,16 @@ public final class UpdatesModel: ObservableObject {
     /// After the person has been sent to the setting, the row offers the
     /// update again rather than the refusal.
     public func clearState(of update: AppUpdate) {
+        guard running[update.id] == nil else { return }
         states[update.id] = nil
     }
 
     /// One at a time: each may quit an application, and several downloads
     /// at once make every row slower.
     public func installAll(service: any BrimServiceProtocol) async {
-        for update in installableHere where states[update.id]?.isBusy != true {
+        guard !isChecking, !isInstalling else { return }
+        for update in installableHere {
+            guard !Task.isCancelled else { return }
             await install(update, service: service)
         }
     }

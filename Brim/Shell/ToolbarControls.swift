@@ -70,6 +70,7 @@ struct LensSwitch: View {
 /// scan can be stopped. Check Again stays in the menu and command bar.
 struct CheckAgainButton: View {
     @ObservedObject var activity: ScanActivity
+    @ObservedObject var updates: UpdatesModel
     let destination: Destination
     let lens: AppsLens
     let presses: Int
@@ -132,7 +133,7 @@ struct CheckAgainButton: View {
             }
             .contentTransition(.opacity)
         }
-        .disabled(isBusy)
+        .disabled(isBusy || updates.isInstalling)
         .help(isBusy ? "Checking" : "Check Again (⌘R)")
     }
 }

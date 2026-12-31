@@ -90,6 +90,48 @@ import Testing
         #expect(model.count == 0)
     }
 
+    @Test func installerHandoffRemainsVisibleUntilConfirmed() async {
+        let url = URL(fileURLWithPath: "/fixture/Demo.app")
+        let update = AppUpdate(bundleID: "com.example.demo", name: "Demo", appURL: url, installedVersion: "1.0",
+                               latestVersion: "2.0", origin: .sparkle(feed: "https://example.com"), route: .installer)
+        let model = UpdatesModel()
+        let service = Shelf(updates: [update])
+        await model.load(service: service)
+        await model.install(update, service: service)
+        #expect(model.count == 0)
+        #expect(model.awaitingInstaller == [update])
+        model.reconcile(with: [installed(url, version: "2.0")])
+        #expect(model.awaitingInstaller.isEmpty)
+    }
+
+    @Test func sameVersionBuildRemainsPendingUntilInstalled() async {
+        let url = URL(fileURLWithPath: "/fixture/Demo.app")
+        let update = AppUpdate(bundleID: "com.example.demo", name: "Demo", appURL: url, installedVersion: "1.0",
+                               latestVersion: "1.0", latestBuild: "42", origin: .sparkle(feed: "https://example.com"),
+                               route: .replace)
+        let model = UpdatesModel()
+        await model.load(service: Shelf(updates: [update]))
+        var demo = installed(url, version: "1.0")
+        model.reconcile(with: [demo])
+        #expect(model.count == 1)
+        demo.buildVersion = "41"
+        model.reconcile(with: [demo])
+        #expect(model.count == 1)
+        demo.buildVersion = "42"
+        model.reconcile(with: [demo])
+        #expect(model.count == 0)
+    }
+
+    @Test func replacementAtTheSamePathDropsTheOldUpdate() async {
+        let url = URL(fileURLWithPath: "/fixture/Demo.app")
+        let update = AppUpdate(bundleID: "com.example.other", name: "Other", appURL: url, installedVersion: "1.0",
+                               latestVersion: "2.0", origin: .sparkle(feed: "https://example.com"), route: .replace)
+        let model = UpdatesModel()
+        await model.load(service: Shelf(updates: [update]))
+        model.reconcile(with: [installed(url, version: "1.0")])
+        #expect(model.installableHere.isEmpty)
+    }
+
     private func orphan(_ name: String) -> Leftover {
         Leftover(url: URL(fileURLWithPath: "/fixture/" + name), size: 100, category: .orphaned,
                  potentialOwner: Identity(bundleID: "org.example." + name, name: name), evidence: "Fixture record")
@@ -116,6 +158,10 @@ private actor Shelf: BrimServiceProtocol {
 
     func leftovers() async throws -> [Leftover] {
         items
+    }
+
+    func installUpdate(_: AppUpdate, progress _: @escaping DownloadProgress.Handler) async -> UpdateOutcome {
+        .openedInstaller
     }
 
     func checkForUpdates() async -> UpdateCheck {

@@ -132,6 +132,7 @@ struct EmptyState: View {
                 .font(.brimFacts)
                 .foregroundStyle(Palette.inkSecondary)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 320)
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
@@ -160,8 +161,10 @@ struct PanePlaceholder: View {
     var body: some View {
         VStack(spacing: 10) {
             Image(systemName: symbol)
-                .font(.system(size: 30, weight: .light))
-                .foregroundStyle(Palette.inkTertiary)
+                .font(.system(size: 30, weight: .regular))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(Palette.inkSecondary)
+                .accessibilityHidden(true)
             Text(title)
                 .font(.brimRowTitle)
                 .foregroundStyle(Palette.inkSecondary)

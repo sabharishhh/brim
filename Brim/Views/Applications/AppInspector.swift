@@ -167,12 +167,13 @@ struct AppInspector: View {
             VStack(alignment: .leading, spacing: 12) {
                 SkeletonBar(width: 140, height: 24)
                 SkeletonBar(width: 260, height: 8)
-                SkeletonRows(count: 4, showsTick: false)
+                SkeletonRows(count: 4, showsTick: false).rows
             }
             .shimmer()
             .appearsAfterBriefWait()
             .padding(.top, 8)
-            .accessibilityLabel("Checking")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Checking app storage")
         } else if let footprint = model.footprint {
             let places = sections.reduce(0) { $0 + $1.locations.count }
             VStack(alignment: .leading, spacing: 12) {
@@ -181,6 +182,11 @@ struct AppInspector: View {
                         .font(.brimFigure)
                         .foregroundStyle(Palette.ink)
                     Text(places == 1 ? "in 1 location" : "in \(places) locations")
+                        .font(.brimFacts)
+                        .foregroundStyle(Palette.inkSecondary)
+                }
+                if places == 0, footprint.completeness.isComplete, footprint.unreadableEntries == 0 {
+                    Text("No files found for this app.")
                         .font(.brimFacts)
                         .foregroundStyle(Palette.inkSecondary)
                 }
@@ -203,7 +209,7 @@ struct AppInspector: View {
             .padding(.top, 8)
         } else if let problem = model.inspectionError {
             VStack(alignment: .leading, spacing: 8) {
-                Label("Could not look", systemImage: "exclamationmark.triangle")
+                Label("Couldn’t read app storage", systemImage: "exclamationmark.triangle")
                     .font(.brimRowTitle)
                     .foregroundStyle(Palette.caution)
                 Text(problem)
