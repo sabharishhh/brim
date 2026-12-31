@@ -44,6 +44,14 @@ final class ApplicationsModelRemovalTests: XCTestCase {
         XCTAssertNil(model.footprint)
     }
 
+    func testAnUnavailableVolumeDoesNotConfirmRemoval() async {
+        let unavailable = app(at: URL(fileURLWithPath: "/Volumes/\(UUID().uuidString)/Demo.app"))
+        let model = ApplicationsModel()
+        await model.load(service: StubInventoryService(applications: [unavailable]))
+        XCTAssertFalse(model.forgetIfRemoved(unavailable))
+        XCTAssertEqual(model.applications, [unavailable])
+    }
+
     /// A fresh list without the selected app clears the selection.
     func testAReloadWithoutTheSelectedAppClearsTheSelection() async {
         let gone = app(at: URL(fileURLWithPath: "/Applications/Gone.app"))

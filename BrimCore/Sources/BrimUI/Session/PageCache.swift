@@ -33,7 +33,7 @@ public struct PageCache<Value: Codable & Sendable>: Sendable {
     public func save(_ value: Value, at date: Date = Date()) {
         let stored = Stored(version: version, savedAt: date, value: value)
         let file = file
-        Task.detached(priority: .utility) {
+        PageCaches.writer.async {
             guard let data = try? JSONEncoder().encode(stored) else { return }
             try? FileManager.default.createDirectory(
                 at: file.deletingLastPathComponent(), withIntermediateDirectories: true
@@ -44,6 +44,9 @@ public struct PageCache<Value: Codable & Sendable>: Sendable {
 }
 
 public enum PageCaches {
+    /// A slow encode of an older scan must finish before a newer scan writes.
+    fileprivate static let writer = DispatchQueue(label: "com.sabharishhh.brim.pages", qos: .utility)
+
     /// `~/Library/Caches/com.sabharishhh.brim/Pages`, deleted with Brim's caches
     /// when Brim removes itself.
     public static var folder: URL {

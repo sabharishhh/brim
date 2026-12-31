@@ -26,7 +26,7 @@ struct KeepsCurrent: ViewModifier {
     }
 
     private var preloadKey: PreloadKey {
-        PreloadKey(active: scenePhase == .active && [.home, .apps].contains(shell.selection),
+        PreloadKey(active: scenePhase == .active && shell.selection == .apps && shell.appsLens == .all,
                    listedAt: listedForPreload)
     }
 
@@ -35,13 +35,13 @@ struct KeepsCurrent: ViewModifier {
             .task { await followApplications() }
             .task { await followBackground() }
             .task(id: preloadKey, priority: .utility) {
-                guard scenePhase == .active, [.home, .apps].contains(shell.selection),
-                      models.applications.listedAt != nil else { return }
-                await service.invalidateRemovalPreviews()
+                guard preloadKey.active, listedForPreload != nil else { return }
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled else { return }
                 await models.applications.preload(service: service)
             }
             .task(id: shell.selection) { await followFreeSpace() }
-            .onReceive(models.applications.$applications) { models.updates.reconcile(with: $0) }
+            .onReceive(models.applications.$applications.dropFirst()) { models.updates.reconcile(with: $0) }
             .onReceive(models.applications.$listedAt.removeDuplicates()) { listedForPreload = $0 }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 Task { await catchUp() }
