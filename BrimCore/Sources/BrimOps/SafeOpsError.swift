@@ -8,6 +8,7 @@ public enum SafeOpsError: Error {
     case failedToUnlink(Int32)
     case crossDeviceLink
     case pathOccupied
+    case recoveryNeeded(String)
 }
 
 /// A failed step's `localizedDescription` is kept in the journal and shown
@@ -21,6 +22,7 @@ extension SafeOpsError: LocalizedError {
         case .failedToRename: "macOS would not let Brim move it."
         case .failedToUnlink: "macOS would not let Brim delete it."
         case .crossDeviceLink: "It is on a different disk from where Brim keeps what it removes."
+        case let .recoveryNeeded(path): "Brim could not put the item back. Check the saved copy at \(path)."
         case .pathOccupied: "Something else is already where it was."
         }
     }

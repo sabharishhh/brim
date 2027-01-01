@@ -246,8 +246,17 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
             guard FileManager.default.fileExists(atPath: candidate.path) else { continue }
             let (surface, capabilities) = try await Self.readBundleSurface(at: candidate, in: root)
             guard let first = surface.components.first else { continue }
+            if identity.bundlePath != nil, let expected = identity.teamID, let current = first.teamIdentifier,
+               expected != current {
+                throw ApplyError.validationFailed("The app's signing team changed. Refresh the app list.")
+            }
             let matches = identity.bundleID == nil || first.bundleIdentifier == identity.bundleID
-            guard matches else { continue }
+            guard matches else {
+                if identity.bundlePath != nil, first.bundleIdentifier != nil {
+                    throw ApplyError.validationFailed("A different app is at this location. Refresh the app list.")
+                }
+                continue
+            }
             return (clean.attaching(surface, capabilities: capabilities), capabilities.completeness)
         }
         let gaps = identity.bundlePath.map { ScanCompleteness(unreadable: [$0]) } ?? .complete
@@ -450,17 +459,10 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
         let context = LAContext()
         var authError: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
-            // No authentication mechanism at all. In a release build that is a
-            // refusal: the prompt must not be skippable.
-            #if DEBUG
-                print("LAContext unavailable, allowing fallback for tests")
-                return
-            #else
-                throw authError ?? NSError(
-                    domain: "BrimService", code: 403,
-                    userInfo: [NSLocalizedDescriptionKey: "Authentication unavailable."]
-                )
-            #endif
+            throw authError ?? NSError(
+                domain: "BrimService", code: 403,
+                userInfo: [NSLocalizedDescriptionKey: "Authentication unavailable."]
+            )
         }
 
         do {
@@ -474,9 +476,8 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
             // Proving presence covers the next few minutes of destructive work, like
             // sudo's timestamp, across a relaunch too.
             await presenceStore.recordPresence()
-        } catch let error as LAError where error.code == .userCancel {
-            throw NSError(domain: "BrimService", code: 403,
-                          userInfo: [NSLocalizedDescriptionKey: "User cancelled authentication."])
+        } catch let error as LAError where [.userCancel, .appCancel, .systemCancel].contains(error.code) {
+            throw ApprovalError.declined
         }
     }
 
@@ -521,18 +522,26 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
         }
     }
 
-    /// Whether anything belonging to this plan's subject is running. Only for a
-    /// whole-app uninstall; tidying one cache while the app is open is not the
-    /// same hazard.
-    private func runningApplicationRefusal(for plan: Plan) -> String? {
-        guard plan.intent.type == .uninstall, plan.intent.explicitTargets.isEmpty else {
-            return nil
+    private func checkRunningApplications(for plan: Plan, mayQuit: Bool = true) async throws -> Bool {
+        guard plan.intent.type == .uninstall, plan.intent.explicitTargets.isEmpty else { return false }
+        let subject = plan.intent.subjectIdentity
+        let paths = plan.steps.filter { $0.executionPhase == .appBundle }.map(\.target)
+        let host = subject.bundlePath ?? paths.first
+        let running = RunningApplications.current()
+        for path in paths where path != host {
+            if let reason = RunningApplications.refusal(bundleID: nil, bundlePath: path, among: running) {
+                throw ApplyError.subjectIsRunning(reason)
+            }
         }
-        let bundlePath = plan.steps.first { $0.executionPhase == .appBundle }?.target
-        return RunningApplications.refusal(
-            bundleID: plan.intent.subjectIdentity.bundleID,
-            bundlePath: bundlePath
-        )
+        guard let reason = RunningApplications.refusal(
+            bundleID: subject.bundleID, bundlePath: host, among: running
+        ) else { return false }
+        guard mayQuit, await RunningApplications.quitBackgroundParts(bundleID: subject.bundleID, bundlePath: host)
+        else {
+            try Task.checkCancellation()
+            throw ApplyError.subjectIsRunning(reason)
+        }
+        return true
     }
 
     public enum UndoError: LocalizedError {
@@ -588,22 +597,9 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
     }
 
     private func applyApprovedPlan(planId: UUID, token: ApprovalToken, authenticated: Bool) async throws {
-        await invalidateRemovalPreviews()
+        try Task.checkCancellation()
         let plan = try await planStore.load(planId: planId)
         let hash = try plan.contentHash()
-
-        // Checked before the token is spent, so quitting the app and asking again
-        // is the whole remedy. A running app keeps its state in memory and writes
-        // it back when it quits, so files removed underneath it reappear.
-        if plan.intent.type == .uninstall, plan.intent.explicitTargets.isEmpty {
-            _ = await RunningApplications.quitBackgroundParts(
-                bundleID: plan.intent.subjectIdentity.bundleID,
-                bundlePath: plan.steps.first { $0.executionPhase == .appBundle }?.target
-            )
-        }
-        if let refusal = runningApplicationRefusal(for: plan) {
-            throw ApplyError.subjectIsRunning(refusal)
-        }
 
         try await tokenStore.consumeAndValidate(
             token: token,
@@ -616,6 +612,8 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
             throw ApplyError.planAlreadyApplied
         }
 
+        try Task.checkCancellation()
+        await invalidateRemovalPreviews()
         let needsAdministrator = plan.steps.contains { $0.capability == .needsHelper }
         if needsAdministrator, !authenticated, let beginPrivilegedBatch,
            let problem = await beginPrivilegedBatch() {
@@ -627,6 +625,14 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
             // compared and discarded, never stored.
             let revalidatedPlan = try await makePlan(intent: plan.intent)
             try validateReviewedPlan(plan, rebuilt: revalidatedPlan)
+            try Task.checkCancellation()
+            if try await checkRunningApplications(for: plan) {
+                // A helper can write settings as it quits.
+                let refreshed = try await makePlan(intent: plan.intent)
+                try validateReviewedPlan(plan, rebuilt: refreshed)
+                _ = try await checkRunningApplications(for: plan, mayQuit: false)
+            }
+            try Task.checkCancellation()
 
             // Revalidation awaits other work, so another apply of this plan may have
             // finished meanwhile.
@@ -699,6 +705,10 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
 
             // One guard, which says what the fingerprints were.
             let sameAction = originalStep.kind == newStep.kind
+                && originalStep.index == newStep.index
+                && originalStep.tier == newStep.tier
+                && originalStep.costOfError == newStep.costOfError
+                && originalStep.registrationBundleID == newStep.registrationBundleID
                 && originalStep.effectiveDisposition == newStep.effectiveDisposition
                 && originalStep.capability == newStep.capability
                 && originalStep.executionPhase == newStep.executionPhase
@@ -757,7 +767,9 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
         var pathsRemaining = Set<String>()
         var unknownPaths = Set<String>()
         let recoveryObservations = await recoveryPresence(for: plan)
-        for step in plan.steps where step.kind.targetIsPath {
+        var observed = Set<String>()
+        for step in plan.steps where step.kind.targetIsPath && step.kind != .revealVendorUninstaller {
+            guard observed.insert(step.target).inserted else { continue }
             let presence = recoveryObservations[step.target] ?? PathObservation.observe(step.target)
             if presence.isAbsent {
                 continue
@@ -822,6 +834,11 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
             followUps.append(.restartForAudioDevice)
         }
 
+        let outcomes = journal?.stepOutcomes ?? [:]
+        let completed = outcomes.filter { $0.value == "ok" || $0.value.hasPrefix("ok_but_preferences_may_return:") }
+        let recoveryWarnings = outcomes.values.compactMap { outcome in
+            outcome.hasPrefix("recovery_needed: ") ? String(outcome.dropFirst("recovery_needed: ".count)) : nil
+        }.sorted()
         let result = VerificationResult(
             planId: planId,
             expectedBytes: plan.expectedTotalBytes,
@@ -839,12 +856,13 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
                     $0.kind == .resetPrivacyGrants && journal?.stepOutcomes[$0.index] == "ok"
                 }.map { "Permission reset command completed for " + $0.target }
                     + dockCheck.completed,
-                failedActions: dockCheck.failures,
+                failedActions: dockCheck.failures + recoveryWarnings,
                 verificationStartedAt: verificationStartedAt
             ),
             packageRecord: plan.homebrewInstallation.map(PackageRecordResult.observe),
             freeSpaceMeasured: freeSpaceMeasured,
-            observedAt: verificationStartedAt
+            observedAt: verificationStartedAt,
+            completedStepIndices: Set(completed.keys)
         )
         if journal != nil {
             try await journalStore.recordVerification(result)
@@ -1097,15 +1115,14 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
                 NSLocalizedDescriptionKey: "This removal has nothing left in the Trash."
             ])
         }
-        let trashed = (journal.stepTrashedURLs ?? [:])
-            .filter { journal.restoreOutcomes?[$0.key] != "ok" }
-            .sorted { $0.key < $1.key }
+        let plan = try await planStore.load(planId: planId)
+        let trashed = try journal.trashItems(for: plan, allowMissing: true)
         var failed: [String] = []
-        for (_, url) in trashed {
+        for item in trashed {
             do {
-                try SafeOps.deleteFromTrash(url)
+                try SafeOps.deleteFromTrash(item.url, expected: item.fingerprint)
             } catch {
-                failed.append(url.lastPathComponent)
+                failed.append(item.url.lastPathComponent)
             }
         }
         await reconcileRegistrations()
@@ -1134,35 +1151,29 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
                 NSLocalizedDescriptionKey: "This removal has already been put back."
             ])
         }
-        let trashedURLs = journal.stepTrashedURLs ?? [:]
-
-        // Refuse up front rather than restoring some steps and failing on the rest:
-        // nothing was trashed, or the Trash has since been emptied.
-        guard plan.isReversible else {
-            throw UndoError.planWasPermanent
+        guard plan.isReversible else { throw UndoError.planWasPermanent }
+        let items = try journal.trashItems(for: plan)
+        guard !items.isEmpty || plan.steps.contains(where: {
+            Self.registrationCanBeRestored($0, plan: plan, journal: journal)
+        }) else {
+            throw UndoError.noLongerInTrash(targets: plan.steps.filter(\.kind.removesFile).map(\.target))
         }
-
-        let missing = plan.steps
-            .filter { $0.effectiveDisposition == .trash && $0.kind != .unloadLaunchdJob }
-            .compactMap { step -> String? in
-                guard journal.restoreOutcomes?[step.index] != "ok" else { return nil }
-                guard let trashed = trashedURLs[step.index] else { return nil }
-                return PathExistence.exists(at: trashed) ? nil : step.target
-            }
-        guard missing.isEmpty else {
-            throw UndoError.noLongerInTrash(targets: missing)
+        for item in items where !PathObservation.observe(item.step.target).isAbsent {
+            throw NSError(domain: "BrimOps", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Brim could not confirm that \(item.step.target) is free. "
+                    + "Check the destination before trying again."
+            ])
         }
-
-        try await restoreFilesAndJobs(plan: plan, journal: journal)
+        try await restoreFilesAndJobs(plan: plan, journal: journal, items: items)
         try await restoreApplicationRegistrations(plan: plan, journal: journal)
 
         // Restoring files does not erase execution receipts or prior checks.
         try await journalStore.markRestored(planId: planId, at: Date())
     }
 
-    private func restoreFilesAndJobs(plan: Plan, journal: JournalEntry) async throws {
+    private func restoreFilesAndJobs(plan: Plan, journal: JournalEntry, items: [JournalEntry.TrashItem]) async throws {
         let planId = plan.planId
-        let trashedURLs = journal.stepTrashedURLs ?? [:]
+        let saved = Dictionary(uniqueKeysWithValues: items.map { ($0.step.index, $0) })
         let fm = FileManager.default
         // 1. Restore items from Trash (atomically fails if path is re-occupied)
         let sortedSteps = plan.undoOrderedSteps
@@ -1185,7 +1196,7 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
                 }
                 continue
             }
-            if let trashedURL = trashedURLs[step.index] {
+            if let item = saved[step.index] {
                 let targetURL = URL(fileURLWithPath: step.target)
                 // We MUST ensure the parent directory exists
                 let parentURL = targetURL.deletingLastPathComponent()
@@ -1194,7 +1205,7 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
                 }
 
                 do {
-                    try SafeOps.restoreItem(from: trashedURL.path, to: step.target)
+                    try SafeOps.restoreItem(from: item.url.path, to: step.target, expected: item.fingerprint)
                     try await journalStore.recordRestoreOutcome(planId: planId, stepIndex: step.index, outcome: "ok")
                 } catch SafeOpsError.pathOccupied {
                     throw NSError(
@@ -1791,22 +1802,13 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
                   journal.restoredAt == nil
             else { continue }
 
-            let trashedURLs = (journal.stepTrashedURLs ?? [:]).filter {
-                journal.restoreOutcomes?[$0.key] != "ok"
-            }
-            let pendingRegistration = plan.steps.contains {
+            guard let saved = try? journal.trashItems(for: plan) else { continue }
+            if saved.isEmpty, !plan.steps.contains(where: {
                 Self.registrationCanBeRestored($0, plan: plan, journal: journal)
+            }) {
+                continue
             }
-            guard !trashedURLs.isEmpty || pendingRegistration else { continue }
-
-            // Only steps whose trashed copy survives count; a partly emptied Trash
-            // makes the plan unrestorable, not half restorable.
-            let survivors = trashedURLs.filter { PathExistence.exists(at: $0.value) }
-            guard survivors.count == trashedURLs.count else { continue }
-
-            let bytes = plan.steps
-                .filter { $0.effectiveDisposition == .trash && trashedURLs[$0.index] != nil }
-                .reduce(0) { $0 + $1.expectedBytes }
+            let bytes = saved.reduce(Int64(0)) { $0 + $1.step.expectedBytes }
 
             items.append(RecoverableItem(
                 planId: plan.planId,

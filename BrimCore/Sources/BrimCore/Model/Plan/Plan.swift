@@ -35,6 +35,10 @@ public enum StepKind: String, Codable, Equatable, Sendable, CaseIterable {
 }
 
 public extension StepKind {
+    var removesFile: Bool {
+        self == .trashPath || self == .trashPathPrivileged || self == .removeLaunchdPlist
+    }
+
     /// Whether this step's `target` names a file, rather than an identifier
     /// such as a bundle id or a launchd label. Anything reading a target as
     /// a path (the "already gone" check, verification) has to ask first.

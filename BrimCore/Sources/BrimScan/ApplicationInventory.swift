@@ -75,7 +75,7 @@ public actor ApplicationInventory {
         developers: inout DeveloperNames
     ) {
         let bundleID = application.identity.bundleID
-        let info = Self.bundleInfo(in: resolved)
+        let info = ApplicationBundle.metadata(in: resolved)
         application.category = info?["LSApplicationCategoryType"] as? String
         application.buildVersion = info?["CFBundleVersion"] as? String
         application.source = ApplicationFacts.source(
@@ -93,14 +93,6 @@ public actor ApplicationInventory {
             application.lastOpened = MDItemCopyAttribute(item, kMDItemLastUsedDate) as? Date
             application.addedAt = MDItemCopyAttribute(item, kMDItemDateAdded) as? Date
         }
-    }
-
-    private static func bundleInfo(in bundle: URL) -> [String: Any]? {
-        let plist = bundle.appendingPathComponent("Contents/Info.plist")
-        guard let data = try? Data(contentsOf: plist),
-              let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-        else { return nil }
-        return values
     }
 
     /// An application to describe, with whether it can be removed on its

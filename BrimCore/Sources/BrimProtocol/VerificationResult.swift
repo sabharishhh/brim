@@ -25,10 +25,12 @@ public struct VerificationResult: Codable, Equatable, Sendable, Identifiable {
     public let toolCleanup: ToolCleanupResult?
     public let packageRecord: PackageRecordResult?
     public let freeSpaceMeasured: Bool?
+    /// Successful actions in the execution journal. Older checks did not store this.
+    public let completedStepIndices: Set<Int>?
 
     /// The paths that went, which is what a list needs to drop a row.
     public func removedPaths(from planned: some Sequence<String>) -> Set<String> {
-        Set(planned).subtracting(remainingPaths)
+        Set(planned).subtracting(remainingPaths).subtracting(report?.unknownPaths ?? [])
     }
 
     public init(
@@ -43,7 +45,8 @@ public struct VerificationResult: Codable, Equatable, Sendable, Identifiable {
         toolCleanup: ToolCleanupResult? = nil,
         packageRecord: PackageRecordResult? = nil,
         freeSpaceMeasured: Bool? = nil,
-        observedAt: Date? = nil
+        observedAt: Date? = nil,
+        completedStepIndices: Set<Int>? = nil
     ) {
         self.planId = planId
         self.expectedBytes = expectedBytes
@@ -57,5 +60,6 @@ public struct VerificationResult: Codable, Equatable, Sendable, Identifiable {
         self.toolCleanup = toolCleanup
         self.packageRecord = packageRecord
         self.freeSpaceMeasured = freeSpaceMeasured
+        self.completedStepIndices = completedStepIndices
     }
 }

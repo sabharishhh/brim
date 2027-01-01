@@ -1,8 +1,34 @@
+@testable import BrimOps
 import XCTest
-import BrimOps
 
 /// Preference domains, and the daemon that writes them back.
 final class PreferenceDomainTests: XCTestCase {
+    func testOnlyTheUsersOwnPreferencesCanRefreshTheDomain() {
+        let home = URL(fileURLWithPath: "/Users/test")
+        let name = "org.example.editor.plist"
+        XCTAssertEqual(PreferenceDomains.userDomain(at: home.path + "/Library/Preferences/" + name, home: home),
+                       "org.example.editor")
+        let unrelated = ["/Library/Preferences", "/Users/test/Documents/Preferences",
+                         "/Users/test/Library/Containers/Example/Data/Library/Preferences"]
+        for folder in unrelated {
+            XCTAssertNil(PreferenceDomains.userDomain(at: folder + "/" + name, home: home))
+        }
+    }
+
+    func testEmptyStubRejectsLinksAndPipes() throws {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("empty.plist")
+        try PropertyListSerialization.data(fromPropertyList: [:], format: .xml, options: 0).write(to: file)
+        let link = folder.appendingPathComponent("link")
+        try files.createSymbolicLink(at: link, withDestinationURL: file)
+        XCTAssertFalse(PreferenceDomains.isEmptyStub(atPath: link.path))
+        let pipe = folder.appendingPathComponent("pipe")
+        XCTAssertEqual(mkfifo(pipe.path, 0o600), 0)
+        XCTAssertFalse(PreferenceDomains.isEmptyStub(atPath: pipe.path))
+    }
 
     func testAnOrdinaryPreferencesFileNamesItsDomain() {
         XCTAssertEqual(
@@ -19,7 +45,7 @@ final class PreferenceDomainTests: XCTestCase {
         XCTAssertEqual(
             PreferenceDomains.domain(
                 forPlistAt: "/Users/x/Library/Preferences/ByHost/"
-                          + "com.example.app.00000000-0000-1000-8000-0123456789AB.plist"
+                    + "com.example.app.00000000-0000-1000-8000-0123456789AB.plist"
             ),
             "com.example.app"
         )
@@ -37,7 +63,8 @@ final class PreferenceDomainTests: XCTestCase {
         XCTAssertFalse(PreferenceDomains.isPlausibleDomain(".GlobalPreferences"))
         XCTAssertFalse(PreferenceDomains.isPlausibleDomain("Apple.Global.Domain"))
         XCTAssertFalse(PreferenceDomains.isPlausibleDomain("kCFPreferencesAnyApplication"))
-        XCTAssertFalse(PreferenceDomains.forget(".GlobalPreferences"))
+        XCTAssertNil(PreferenceDomains.userDomain(at: "/Users/test/Library/Preferences/.GlobalPreferences.plist",
+                                                  home: URL(fileURLWithPath: "/Users/test")))
         XCTAssertTrue(PreferenceDomains.isPlausibleDomain("com.example.app"))
     }
 

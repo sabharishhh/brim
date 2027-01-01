@@ -28,41 +28,45 @@ public enum RunningApplications {
             Running(
                 bundleIdentifier: $0.bundleIdentifier,
                 name: $0.localizedName ?? $0.bundleURL?.lastPathComponent ?? "an application",
-                bundlePath: $0.bundleURL?.resolvingSymlinksInPath().path,
+                bundlePath: $0.bundleURL?.path,
                 isBackground: $0.activationPolicy != .regular
             )
         }
     }
 
-    /// Quits the app's own background parts when nothing with a window is open,
-    /// and says whether they all went. A background part has no window to quit
-    /// it from and holds no unsaved work, so quitting it is part of the
-    /// removal: asked first, forced only if it will not go. Anything with a
-    /// window stays the person's to quit.
+    /// Use the same process handles for the eligibility check and termination.
+    @MainActor
     public static func quitBackgroundParts(bundleID: String?, bundlePath: String?) async -> Bool {
-        guard partsBrimMayQuit(bundleID: bundleID, bundlePath: bundlePath) != nil else { return false }
-        // Matched the same way, so the one asked to quit is the one found.
-        let parts = await MainActor.run {
-            NSWorkspace.shared.runningApplications.filter { app in
-                app.bundleIdentifier != Bundle.main.bundleIdentifier
-                    && !whatIsRunning(bundleID: bundleID, bundlePath: bundlePath, among: [
-                        Running(bundleIdentifier: app.bundleIdentifier, name: "",
-                                bundlePath: app.bundleURL?.resolvingSymlinksInPath().path)
-                    ]).isEmpty
+        let resolved = bundlePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+        let parts = NSWorkspace.shared.runningApplications.filter { app in
+            guard app != NSRunningApplication.current, !isSelf(app.bundleIdentifier, Bundle.main.bundleIdentifier)
+            else { return false }
+            return matches(bundleID, resolved, app.bundleIdentifier, app.bundleURL?.resolvingSymlinksInPath().path)
+        }
+        guard !Task.isCancelled, parts.allSatisfy({ $0.activationPolicy != .regular }) else { return false }
+        for app in parts where !app.isTerminated {
+            guard !Task.isCancelled, app.activationPolicy != .regular else { return false }
+            app.terminate()
+        }
+        if await waitForExit(parts, attempts: 15) {
+            return true
+        }
+        for app in parts where !app.isTerminated {
+            guard !Task.isCancelled, app.activationPolicy != .regular else { return false }
+            app.forceTerminate()
+        }
+        return await waitForExit(parts, attempts: 10)
+    }
+
+    @MainActor
+    private static func waitForExit(_ parts: [NSRunningApplication], attempts: Int) async -> Bool {
+        for _ in 0 ..< attempts {
+            if parts.allSatisfy(\.isTerminated) {
+                return true
             }
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return false }
         }
-        guard !parts.isEmpty else { return true }
-        await MainActor.run { parts.forEach { $0.terminate() } }
-        for _ in 0 ..< 15 where await stillUp(parts) {
-            try? await Task.sleep(for: .milliseconds(200))
-        }
-        if await stillUp(parts) {
-            await MainActor.run { parts.forEach { $0.forceTerminate() } }
-            for _ in 0 ..< 10 where await stillUp(parts) {
-                try? await Task.sleep(for: .milliseconds(200))
-            }
-        }
-        return await !stillUp(parts)
+        return parts.allSatisfy(\.isTerminated)
     }
 
     /// What Brim may quit for a removal: every running part of the app if none
@@ -72,12 +76,19 @@ public enum RunningApplications {
         selfBundleID: String? = Bundle.main.bundleIdentifier
     ) -> [Running]? {
         let runningParts = whatIsRunning(bundleID: bundleID, bundlePath: bundlePath, among: running)
-            .filter { $0.bundleIdentifier != selfBundleID }
+            .filter { !isSelf($0.bundleIdentifier, selfBundleID) }
         return runningParts.allSatisfy(\.isBackground) ? runningParts : nil
     }
 
-    private static func stillUp(_ parts: [NSRunningApplication]) async -> Bool {
-        await MainActor.run { parts.contains { !$0.isTerminated } }
+    private static func isSelf(_ identifier: String?, _ ownID: String?) -> Bool {
+        ownID != nil && identifier == ownID
+    }
+
+    private static func matches(_ id: String?, _ path: String?, _ otherID: String?, _ otherPath: String?) -> Bool {
+        if let path, let otherPath {
+            return otherPath == path || otherPath.hasPrefix(path + "/")
+        }
+        return id != nil && id == otherID
     }
 
     /// Whether this identity, or anything inside its bundle, is running: the
@@ -93,16 +104,8 @@ public enum RunningApplications {
         }
 
         return running.filter { candidate in
-            // The selected path distinguishes copies sharing an identifier.
-            // Fall back to identifier matching only when a path is unknown.
-            if let resolvedBundle, let theirPath = candidate.bundlePath {
-                let resolvedCandidate = URL(fileURLWithPath: theirPath).resolvingSymlinksInPath().path
-                return resolvedCandidate == resolvedBundle || resolvedCandidate.hasPrefix(resolvedBundle + "/")
-            }
-            if let bundleID, let theirs = candidate.bundleIdentifier, theirs == bundleID {
-                return true
-            }
-            return false
+            let path = candidate.bundlePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+            return matches(bundleID, resolvedBundle, candidate.bundleIdentifier, path)
         }
     }
 
@@ -115,7 +118,7 @@ public enum RunningApplications {
         selfBundleID: String? = Bundle.main.bundleIdentifier
     ) -> String? {
         let blocking = whatIsRunning(bundleID: bundleID, bundlePath: bundlePath, among: running)
-            .filter { $0.bundleIdentifier != selfBundleID }
+            .filter { !isSelf($0.bundleIdentifier, selfBundleID) }
         guard !blocking.isEmpty else { return nil }
 
         let names = Array(Set(blocking.map(\.name))).sorted()

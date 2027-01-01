@@ -72,9 +72,7 @@ enum PendingRemovalRecheck {
 
     static func isRemoval(_ plan: Plan) -> Bool {
         plan.intent.type == .uninstall && plan.intent.explicitTargets.isEmpty
-            && plan.steps.contains {
-                $0.kind == .trashPath || $0.kind == .trashPathPrivileged || $0.kind == .removeLaunchdPlist
-            }
+            && plan.steps.contains(where: \.kind.removesFile)
     }
 }
 
@@ -99,8 +97,8 @@ enum RemovalReturn {
     static func paths(plan: Plan, entry: JournalEntry) -> [String] {
         let neverWent = entry.verifications?.first?.remainingPaths ?? []
         return plan.steps.compactMap { step in
-            guard [.trashPath, .trashPathPrivileged, .removeLaunchdPlist].contains(step.kind),
-                  let outcome = entry.stepOutcomes[step.index], outcome == "ok" || outcome == "already_gone",
+            guard step.kind.removesFile, let outcome = entry.stepOutcomes[step.index],
+                  outcome == "ok" || outcome == "already_gone" || outcome.hasPrefix("ok_but_preferences_may_return:"),
                   !neverWent.contains(step.target) else { return nil }
             return step.target
         }
@@ -115,12 +113,8 @@ enum RemovalReturn {
 
     /// One row for a folder that came back with what is inside it.
     static func outermost(_ paths: [String]) -> [String] {
-        let sorted = paths.sorted { $0.count < $1.count }
-        var kept: [String] = []
-        for path in sorted where !kept.contains(where: { path.hasPrefix($0 + "/") }) {
-            kept.append(path)
-        }
-        return kept.sorted()
+        let roots = Set(paths)
+        return roots.filter { !Planner.hasAncestor(of: $0, in: roots) }.sorted()
     }
 
     static func state(back: [String], plan: Plan, installed: Set<String>) -> RemovalRecheck.State {

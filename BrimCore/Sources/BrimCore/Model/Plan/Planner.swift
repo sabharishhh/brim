@@ -11,8 +11,6 @@ public struct Planner: Sendable {
         var expectedTotalBytes: Int64 = 0
         var index = 0
 
-        let fm = FileManager.default
-
         var evaluatedItems = evaluatedFootprint.items
 
         // Explicit ticks may promote found rows, but never a shared veto or a new path.
@@ -29,13 +27,20 @@ public struct Planner: Sendable {
             }
         }
 
+        let selection = Selection(evaluatedItems)
+        evaluatedItems = selection.items
+        let host = intent.subjectIdentity.bundlePath ?? evaluatedFootprint.identity.bundlePath
+
         // Reset eligible identifiers before their code leaves; preserve shared grants.
         if intent.type == .uninstall,
            intent.explicitTargets.isEmpty,
            evaluatedFootprint.survivingCopies.isEmpty,
            evaluatedFootprint.completeness.isComplete,
            evaluatedItems.contains(where: {
-               $0.selection == .selected && $0.footprintItem.evidence.url.pathExtension == "app"
+               let path = $0.footprintItem.evidence.url.path
+               return $0.selection == .selected && (host == nil || host == path)
+                   && (evaluatedFootprint.identity.identitySurface?.bundlePath == path
+                       || ApplicationBundle.isBundle(atPath: path))
            }),
            let bundleID = intent.subjectIdentity.bundleID {
             let componentIDs = CompanionRelationships.embeddedPrivacyIdentifiers(in: evaluatedFootprint.identity)
@@ -65,9 +70,7 @@ public struct Planner: Sendable {
         // Nested paths leave with the selected containing bundle.
         let removedWhole = Set(evaluatedItems.compactMap { item -> String? in
             guard case .selected = item.selection else { return nil }
-            let path = item.footprintItem.evidence.url.standardizedFileURL.path
-            let helperOnly = item.footprintItem.capability == .needsHelper
-            return helperOnly && !HelperScope.covers(path) ? nil : path
+            return item.footprintItem.evidence.url.standardizedFileURL.path
         })
 
         var plannedPaths = Set<String>()
@@ -78,14 +81,6 @@ public struct Planner: Sendable {
             if Self.hasAncestor(of: standardized, in: removedWhole) {
                 continue
             }
-            // Shown with its reason whatever its tier, and never offered for ticking:
-            // nothing Brim may do would remove it.
-            if HelperScope.signInFolders.contains(targetURL.deletingLastPathComponent().path),
-               let kept = HelperScope.keptOut(targetPath, bytes: item.footprintItem.sizeBytes) {
-                excludedItems.append(kept)
-                continue
-            }
-
             switch item.selection {
             case .selected:
                 guard plannedPaths.insert(standardized).inserted else { continue }
@@ -96,15 +91,7 @@ public struct Planner: Sendable {
                     continue
                 }
 
-                // Capture fingerprint for TOCTOU protection
-                var fingerprint: TargetFingerprint? = nil
-                if let attrs = try? fm.attributesOfItem(atPath: targetPath),
-                   let dev = attrs[.systemNumber] as? Int32,
-                   let ino = attrs[.systemFileNumber] as? UInt64,
-                   let mtime = attrs[.modificationDate] as? Date {
-                    fingerprint = TargetFingerprint(dev: dev, ino: ino, mtime: mtime)
-                }
-
+                let fingerprint = selection.fingerprints[targetPath]
                 let sizeBytes = item.footprintItem.sizeBytes
                 expectedTotalBytes += sizeBytes
 
@@ -116,42 +103,23 @@ public struct Planner: Sendable {
                 let disposition = StepDisposition.default(for: item.costOfError)
                 let isReversible = disposition == .trash
 
-                // Root's folders need administrator cleanup, so one selection can mix the
-                // person's files and root's in one plan. Only what it will take becomes a
-                // step; the rest stays out with its reason (`HelperScope.keptOut`).
                 let needsPrivilege = item.footprintItem.capability == .needsHelper
-                if needsPrivilege, let kept = HelperScope.keptOut(targetPath, bytes: sizeBytes) {
-                    expectedTotalBytes -= sizeBytes
-                    excludedItems.append(kept)
-                    continue
-                }
-
-                // A locked file gets its own unlock step before the removal, shown in the
-                // review, rather than silently dropping out of the plan.
-                if let lock = ArtifactLock.on(path: targetPath) {
-                    if lock.canBeCleared {
-                        steps.append(Step(
-                            index: index,
-                            kind: .clearImmutableFlag,
-                            target: targetPath,
-                            targetFingerprint: fingerprint,
-                            tier: item.footprintItem.evidence.tier,
-                            evidence: "This is locked, the way Finder's Get Info panel locks a "
-                                + "file. Brim unlocks it first, or nothing below can move.",
-                            expectedBytes: 0,
-                            capability: item.footprintItem.capability,
-                            reversible: true,
-                            costOfError: item.costOfError,
-                            executionPhase: .privacyReset
-                        ))
-                        index += 1
-                    } else {
-                        excludedItems.append(ExcludedItem(
-                            target: targetPath,
-                            reason: "macOS locked this. Brim cannot unlock it."
-                        ))
-                        continue
-                    }
+                if selection.locked.contains(targetPath) {
+                    steps.append(Step(
+                        index: index,
+                        kind: .clearImmutableFlag,
+                        target: targetPath,
+                        targetFingerprint: fingerprint,
+                        tier: item.footprintItem.evidence.tier,
+                        evidence: "This is locked, the way Finder's Get Info panel locks a "
+                            + "file. Brim unlocks it first, or nothing below can move.",
+                        expectedBytes: 0,
+                        capability: item.footprintItem.capability,
+                        reversible: true,
+                        costOfError: item.costOfError,
+                        executionPhase: .privacyReset
+                    ))
+                    index += 1
                 }
 
                 if needsPrivilege {
@@ -291,7 +259,9 @@ public struct Planner: Sendable {
 
         if intent.type == .uninstall,
            intent.explicitTargets.isEmpty,
-           let bundleStep = steps.first(where: { $0.executionPhase == .appBundle }),
+           let bundleStep = steps.first(where: {
+               $0.executionPhase == .appBundle && (host == nil || $0.target == host)
+           }),
            let found = VendorUninstallerDetector.insideBundle(
                at: URL(fileURLWithPath: bundleStep.target)
            ) {

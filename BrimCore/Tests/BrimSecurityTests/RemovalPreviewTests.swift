@@ -40,6 +40,26 @@ struct RemovalPreviewTests {
         #expect(FileManager.default.fileExists(atPath: arrived.path))
     }
 
+    @Test func replacingTheAppIdentifierInvalidatesApprovalAndNewReviews() async throws {
+        let fixture = try PreviewFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.folder) }
+        let service = fixture.service()
+        let plan = try await service.plan(intent: fixture.intent)
+        let token = try await service.approvedToken(planId: plan.planId, requester: plan.intent.requesterIdentity)
+        let metadata = fixture.app.appendingPathComponent("Contents/Info.plist")
+        let changed = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "org.example.replacement"], format: .xml, options: 0
+        )
+        try changed.write(to: metadata)
+        await #expect(throws: BrimService.ApplyError.self) {
+            try await service.apply(planId: plan.planId, token: token)
+        }
+        await #expect(throws: BrimService.ApplyError.self) {
+            _ = try await service.plan(intent: fixture.intent)
+        }
+        #expect(try Data(contentsOf: metadata) == changed)
+    }
+
     private func paths(in plan: Plan) -> Set<String> {
         Set(plan.steps.map { URL(fileURLWithPath: $0.target).resolvingSymlinksInPath().path })
     }

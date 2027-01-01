@@ -79,7 +79,7 @@ public struct TierSVetoEngine: Sendable {
             survivingCopies: survivingCopies,
             protectedComponentIdentifiers: Set(footprint.identity.searchBundleIdentifiers)
                 .union(companionIdentifiers).filter { identifier in
-                    applications.contains { Self.protectionIdentifiers(of: $0).contains(identifier.lowercased()) }
+                    others[identifier.lowercased()] != nil
                 }.sorted()
         )
     }

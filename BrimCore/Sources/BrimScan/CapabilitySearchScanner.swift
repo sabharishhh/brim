@@ -326,23 +326,7 @@ public extension CapabilitySearchScanner {
 
     /// Only a bounded regular metadata file can name a reviewed application.
     static func applicationIdentifier(at path: String) -> String? {
-        let bundle = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard bundle >= 0 else { return nil }
-        defer { close(bundle) }
-        let contents = openat(bundle, "Contents", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard contents >= 0 else { return nil }
-        defer { close(contents) }
-        let descriptor = openat(contents, "Info.plist", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard descriptor >= 0 else { return nil }
-        defer { close(descriptor) }
-        var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_size > 0, info.st_size <= 4 * 1024 * 1024 else { return nil }
-        let size = Int(info.st_size)
-        var data = Data(count: size)
-        let count = data.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, size) }
-        guard count == size,
-              let metadata = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+        guard let metadata = ApplicationBundle.metadata(in: URL(fileURLWithPath: path)),
               let identifier = metadata["CFBundleIdentifier"] as? String, !identifier.isEmpty else { return nil }
         return identifier
     }
