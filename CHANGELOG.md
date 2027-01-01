@@ -3,6 +3,20 @@
 All notable changes to Brim are recorded here. Versions follow
 [semantic versioning](https://semver.org).
 
+## [1.2] - 2027-01-01
+
+- Keep folders that contain protected or unticked items. Other selected
+  files in those folders can still be removed.
+- Check the app again before removal and stop a batch when you decline
+  approval.
+- Preserve the original file if a move to the Trash fails. Undo and
+  permanent deletion now check that each saved file is the original.
+- Count only confirmed file removals in the results.
+- Keep removal reviews open when you resize the window and reuse search
+  results as you browse apps.
+- Check updates by build number and skip repeated requests for the same
+  update feed.
+
 ## [1.1] - 2026-10-27
 
 - Load removal previews in the background and reuse scans when selections change.
@@ -35,5 +49,6 @@ The first release.
 - Space, Developer and Energy show where storage goes, which build caches
   can be cleared and which apps use power.
 
+[1.2]: https://github.com/sabharishhh/brim/releases/tag/v1.2
 [1.1]: https://github.com/sabharishhh/brim/releases/tag/v1.1
 [1.0]: https://github.com/sabharishhh/brim/releases/tag/v1.0

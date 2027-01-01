@@ -7,6 +7,23 @@ public actor IdentityResolver {
     private struct CacheEntry {
         let identity: Identity
         let timestamp: Date
+        let stamp: Stamp
+    }
+
+    private struct Stamp: Equatable {
+        let device: Int32
+        let inode: UInt64
+        let seconds: Int
+        let nanoseconds: Int
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            seconds = info.st_ctimespec.tv_sec
+            nanoseconds = info.st_ctimespec.tv_nsec
+        }
     }
 
     private var cache: [URL: CacheEntry] = [:]
@@ -17,34 +34,30 @@ public actor IdentityResolver {
     }
 
     public func resolve(bundleURL: URL) async -> Identity {
-        if let entry = cache[bundleURL], Date().timeIntervalSince(entry.timestamp) < cacheTTL {
-            return entry.identity
+        let resolved = bundleURL.resolvingSymlinksInPath()
+        let boundary = root.rootURL.resolvingSymlinksInPath().path
+        guard boundary == "/" || resolved.path == boundary || resolved.path.hasPrefix(boundary + "/") else {
+            return Identity(name: "Out of bounds")
         }
-        let identity = await parseBundle(bundleURL)
-        if !Task.isCancelled {
-            cache[bundleURL] = CacheEntry(identity: identity, timestamp: Date())
-        }
-        return identity
+        return await resolve(bundleURL, metadata: ApplicationBundle.metadataURL(in: resolved), parse: parseBundle)
     }
 
     public func resolve(launchdPlistURL: URL) async -> Identity {
-        if let entry = cache[launchdPlistURL], Date().timeIntervalSince(entry.timestamp) < cacheTTL {
-            return entry.identity
-        }
-        let identity = await parseLaunchd(launchdPlistURL)
-        if !Task.isCancelled {
-            cache[launchdPlistURL] = CacheEntry(identity: identity, timestamp: Date())
-        }
-        return identity
+        await resolve(launchdPlistURL, metadata: launchdPlistURL, parse: parseLaunchd)
     }
 
     public func resolve(receiptURL: URL) async -> Identity {
-        if let entry = cache[receiptURL], Date().timeIntervalSince(entry.timestamp) < cacheTTL {
+        await resolve(receiptURL, metadata: receiptURL, parse: parseReceipt)
+    }
+
+    private func resolve(_ url: URL, metadata: URL, parse: (URL) async -> Identity) async -> Identity {
+        let stamp = Stamp(metadata)
+        if let entry = cache[url], stamp == entry.stamp, Date().timeIntervalSince(entry.timestamp) < cacheTTL {
             return entry.identity
         }
-        let identity = await parseReceipt(receiptURL)
-        if !Task.isCancelled {
-            cache[receiptURL] = CacheEntry(identity: identity, timestamp: Date())
+        let identity = await parse(url)
+        if !Task.isCancelled, let stamp, stamp == Stamp(metadata) {
+            cache[url] = CacheEntry(identity: identity, timestamp: Date(), stamp: stamp)
         }
         return identity
     }
@@ -61,12 +74,12 @@ public actor IdentityResolver {
         }
 
         let name = bundleURL.deletingPathExtension().lastPathComponent
-        let bundle = Bundle(url: bundleURL)
-        let bundleID = bundle?.bundleIdentifier
-        let version = bundle?.infoDictionary?["CFBundleShortVersionString"] as? String
+        let metadata = ApplicationBundle.metadata(in: URL(fileURLWithPath: realPath))
+        let bundleID = metadata?["CFBundleIdentifier"] as? String
+        let version = metadata?["CFBundleShortVersionString"] as? String
         // The name the bundle uses for itself, which it names its folders after
         // and which is not always its file name.
-        let declaredName = (bundle?.infoDictionary?["CFBundleName"] as? String)
+        let declaredName = (metadata?["CFBundleName"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 }
 
         var teamID: String? = nil

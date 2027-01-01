@@ -59,15 +59,18 @@ struct LaunchdUndoReceiptTests {
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: base) }
         let declaration = base.appendingPathComponent("job.plist")
-        let recovery = base.appendingPathComponent("saved-job.plist")
-        try Data("fixture".utf8).write(to: recovery)
+        try Data("fixture".utf8).write(to: declaration)
+        let fingerprint = try Self.fingerprint(of: declaration)
+        let recovery = try #require(try SafeOps.trashItem(targetPath: declaration.path, expectedDev: fingerprint.dev,
+                                                          expectedIno: fingerprint.ino))
         let plan = Plan(planId: UUID(), createdAt: Date(), engineVersion: "test", osVersion: "test",
                         intent: PlanIntent(type: .uninstall, subjectIdentity: Identity(name: "Fixture")),
                         steps: [
                             Step(index: 0, kind: .unloadLaunchdJob, target: declaration.path, targetFingerprint: nil,
                                  tier: .A, evidence: "Fixture", expectedBytes: 0, capability: .ok,
                                  reversible: true, costOfError: .medium, executionPhase: .launchd),
-                            Step(index: 1, kind: .removeLaunchdPlist, target: declaration.path, targetFingerprint: nil,
+                            Step(index: 1, kind: .removeLaunchdPlist, target: declaration.path,
+                                 targetFingerprint: fingerprint,
                                  tier: .A, evidence: "Fixture", expectedBytes: 0, capability: .ok,
                                  reversible: true, costOfError: .low, executionPhase: .launchd, disposition: .trash)
                         ], excludedItems: [], expectedTotalBytes: 0)

@@ -14,6 +14,51 @@ public enum ApplicationBundle {
         return inner
     }
 
+    static func metadataURL(in bundle: URL) -> URL {
+        var info = stat()
+        for name in ["Contents/Info.plist", "Resources/Info.plist", "Info.plist"] {
+            let file = bundle.appendingPathComponent(name)
+            if lstat(file.path, &info) == 0 || errno != ENOENT {
+                return file
+            }
+        }
+        return codeLocation(of: bundle).appendingPathComponent("Info.plist")
+    }
+
+    /// Read the current metadata instead of reusing a cached Bundle for a replaced app.
+    package static func metadata(in bundle: URL) -> [String: Any]? {
+        let file = metadataURL(in: bundle)
+        let directory = file.deletingLastPathComponent()
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let root = open(bundle.path, flags)
+        guard root >= 0 else { return nil }
+        defer { close(root) }
+        let parent: Int32 = if directory.path == bundle.path {
+            root
+        } else if directory.deletingLastPathComponent().path == bundle.path {
+            openat(root, directory.lastPathComponent, flags)
+        } else {
+            open(directory.path, flags)
+        }
+        guard parent >= 0 else { return nil }
+        defer {
+            if parent != root {
+                close(parent)
+            }
+        }
+        let descriptor = openat(parent, "Info.plist", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > 0, info.st_size <= 4 * 1024 * 1024 else { return nil }
+        let size = Int(info.st_size)
+        var data = Data(count: size)
+        let count = data.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, size) }
+        guard count == size else { return nil }
+        return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+    }
+
     /// A wrapper's executable link is an exact relationship, unlike its name
     /// or installation date. Read the link itself so a removed target still
     /// identifies the wrapper that was left behind.

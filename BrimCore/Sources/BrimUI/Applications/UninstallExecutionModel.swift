@@ -147,14 +147,13 @@ public final class UninstallExecutionModel: ObservableObject {
         }
     }
 
-    /// Steps that remove something, without the bookkeeping ones, so "12
-    /// locations" means twelve things on disk.
+    /// Keep actions such as unlocking a file visible during review.
     private nonisolated static let bookkeepingKinds: Set<StepKind> = [
         .resetPrivacyGrants, .unloadLaunchdJob, .unregisterLaunchServices, .removeDockShortcut
     ]
 
     public var removalSteps: [Step] {
-        (plan?.steps ?? []).filter { !Self.bookkeepingKinds.contains($0.kind) }
+        (plan?.steps ?? []).filter(\.kind.removesFile)
     }
 
     /// What the plan keeps and cannot be ticked, with the reason. Shown
@@ -188,6 +187,7 @@ public final class UninstallExecutionModel: ObservableObject {
     }
 
     public func prepare(intent: PlanIntent, service: any BrimServiceProtocol) async {
+        guard phase != .executing else { return }
         preparation += 1
         self.service = service
         baseIntent = intent
@@ -218,6 +218,7 @@ public final class UninstallExecutionModel: ObservableObject {
     /// names a command rather than paths, so planning it again from its intent
     /// would review something else.
     public func adopt(plan adopted: Plan, service: any BrimServiceProtocol) {
+        guard phase != .executing else { return }
         preparation += 1
         self.service = service
         baseIntent = adopted.intent
@@ -250,6 +251,8 @@ public final class UninstallExecutionModel: ObservableObject {
     /// list behind it can drop them without rescanning.
     public var onRemoved: (@MainActor (Set<String>) -> Void)?
 
+    private(set) var approvalCancelled = false
+
     /// One authorization for the whole plan, then apply, then verify.
     public func authorize(requesterIdentity: String) async {
         // Not while a new plan is being built: the one on screen no longer
@@ -257,11 +260,14 @@ public final class UninstallExecutionModel: ObservableObject {
         guard canAuthorize, let service, let plan else { return }
 
         phase = .executing
+        approvalCancelled = false
         do {
+            try Task.checkCancellation()
             try await service.approveAndApply(
                 planId: plan.planId, requesterIdentity: requesterIdentity
             )
         } catch {
+            approvalCancelled = error is CancellationError || error as? ApprovalError == .declined
             phase = .failed(error.localizedDescription)
             return
         }
@@ -272,7 +278,7 @@ public final class UninstallExecutionModel: ObservableObject {
             phase = .verified(result)
             // Whatever the check proved gone, said straight away. What is
             // still there stays on screen, because it is still there.
-            let planned = plan.steps.filter(\.kind.targetIsPath).map(\.target)
+            let planned = plan.steps.filter(\.kind.removesFile).map(\.target)
             onRemoved?(result.removedPaths(from: planned))
         } catch {
             phase = .appliedButUnverified(error.localizedDescription)

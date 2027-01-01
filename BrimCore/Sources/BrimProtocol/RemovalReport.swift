@@ -145,7 +145,7 @@ public struct RemovalReport: Codable, Equatable, Sendable {
         failedActions: [String] = [],
         verificationStartedAt: Date? = nil
     ) -> RemovalReport {
-        let planned = Set(plan.steps.filter(\.kind.targetIsPath).map(\.target))
+        let planned = Set(plan.steps.filter(\.kind.removesFile).map(\.target))
         let untickedObservations = Self.untickedObservations(in: plan, planned: planned, exists: exists)
         let unknown = unknownPaths.union(untickedObservations.filter(\.1.isUnknown).map(\.0))
         var kept: [Kept] = []

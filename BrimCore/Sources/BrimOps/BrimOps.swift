@@ -1,16 +1,10 @@
+import BrimCore
 import Foundation
 import Darwin
 
 public struct SafeOps {
     
-    /// Moves an item by opening its parent and using the `*at` system calls, so
-    /// nothing in the path can be swapped between the check and the move.
-    /// - Parameters:
-    ///   - targetPath: the absolute path to the item.
-    ///   - expectedDev: the device ID from the plan's fingerprint.
-    ///   - expectedIno: the inode from the plan's fingerprint.
-    ///   - destFd: a descriptor for the destination directory (`O_DIRECTORY`).
-    ///   - destName: the item's name in the destination.
+    /// Check the item relative to its opened parent and move it without overwriting a destination.
     public static func renameSecurely(
         targetPath: String,
         expectedDev: Int32,
@@ -44,7 +38,7 @@ public struct SafeOps {
         }
         
         // Rename the item into the secure destination
-        let renameResult = renameat(parentFd, itemName, destFd, destName)
+        let renameResult = renameatx_np(parentFd, itemName, destFd, destName, UInt32(RENAME_EXCL))
         guard renameResult == 0 else {
             let err = errno
             if err == EXDEV {
@@ -82,23 +76,32 @@ public struct SafeOps {
             throw SafeOpsError.fingerprintMismatch
         }
     }
-    
+}
+
+public extension SafeOps {
     /// Moves an item to the Trash safely. It is first renamed into an isolated
     /// folder on the same volume, so a path swapped after the fingerprint check
     /// cannot redirect the move, then given its original name back so the
     /// Trash shows something recognisable. Finder's Put Back does not work, as
     /// macOS records the isolated folder as the origin; Brim restores from the
     /// trashed URL its journal records.
-    public static func trashItem(
+    static func trashItem(
         targetPath: String,
         expectedDev: Int32,
         expectedIno: UInt64
     ) throws -> URL? {
         let targetURL = URL(fileURLWithPath: targetPath)
-        // 1. Create a secure temp directory on the same volume (for renameat to work without EXDEV)
+        return try trashItem(at: targetURL, expectedDev: expectedDev, expectedIno: expectedIno, move: moveToTrash)
+    }
+
+    internal static func trashItem(
+        at targetURL: URL, expectedDev: Int32, expectedIno: UInt64, move: (URL) throws -> URL?
+    ) throws -> URL? {
+        let targetPath = targetURL.path
         let fm = FileManager.default
         let volumeURL = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: targetURL, create: true)
-        defer { try? fm.removeItem(at: volumeURL) }
+        // Only remove an empty directory. A failed move may still need recovery.
+        defer { _ = rmdir(volumeURL.path) }
         
         let destFd = open(volumeURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard destFd >= 0 else {
@@ -107,15 +110,11 @@ public struct SafeOps {
         defer { close(destFd) }
         try verifyParentDescriptor(destFd, expectedPath: volumeURL.path)
         
-        // 2. Perform the secure rename
         let destName = UUID().uuidString
         try renameSecurely(targetPath: targetPath, expectedDev: expectedDev, expectedIno: expectedIno, destFd: destFd, destName: destName)
         
-        // 3. Now that it is in our secure isolated temp directory, we can safely delete or trash it recursively
         let isolatedURL = volumeURL.appendingPathComponent(destName)
 
-        // 4. Give it its name back. It is no longer reachable by its original
-        // path, so nothing can be substituted here.
         let originalName = targetURL.lastPathComponent
         var toTrash = isolatedURL
         if Self.isUsableTrashName(originalName) {
@@ -127,27 +126,28 @@ public struct SafeOps {
             }
         }
 
-        // Move to Trash using FileManager since the item is now in an isolated temp space.
-        #if DEBUG
-        if let stand = Self.standInTrash() {
-            // Its own name in a folder of its own, as the real Trash keeps it.
-            let slot = stand.appendingPathComponent(UUID().uuidString)
-            try fm.createDirectory(at: slot, withIntermediateDirectories: true)
-            let landing = slot.appendingPathComponent(toTrash.lastPathComponent)
-            try fm.moveItem(at: toTrash, to: landing)
-            return landing
+        do {
+            try verifyTargetFingerprint(targetPath: toTrash.path, expectedDev: expectedDev, expectedIno: expectedIno)
+            return try move(toTrash)
+        } catch {
+            try putBackAfterFailure(toTrash, target: targetPath)
+            throw error
         }
-        #endif
-        var resultingURL: NSURL? = nil
-        try fm.trashItem(at: toTrash, resultingItemURL: &resultingURL)
-        return resultingURL as URL?
+    }
+
+    private static func putBackAfterFailure(_ staged: URL, target: String) throws {
+        do {
+            try restoreItem(from: staged.path, to: target)
+        } catch {
+            throw SafeOpsError.recoveryNeeded(staged.path)
+        }
     }
 
     /// Deletes for good something a removal put in the Trash. Only an item
     /// directly inside a Trash folder is accepted, so a tampered or moved URL
     /// reaches nothing else. A link is removed as a link. Already gone is not an
     /// error.
-    public static func deleteFromTrash(_ url: URL) throws {
+    static func deleteFromTrash(_ url: URL, expected: TargetFingerprint? = nil) throws {
         let path = url.standardizedFileURL.path
         guard isInTrash(path) else {
             throw NSError(domain: "SafeOps", code: Int(EPERM), userInfo: [
@@ -155,8 +155,14 @@ public struct SafeOps {
             ])
         }
         var info = stat()
-        guard lstat(path, &info) == 0 else { return }
-        try FileManager.default.removeItem(atPath: path)
+        guard lstat(path, &info) == 0 else {
+            if errno == ENOENT {
+                return
+            }
+            throw SafeOpsError.failedToStat(errno)
+        }
+        try deleteItem(targetPath: path, expectedDev: expected?.dev ?? info.st_dev,
+                       expectedIno: expected?.ino ?? info.st_ino)
     }
 
     /// Directly inside the person's Trash, a volume's Trash, or, under
@@ -167,11 +173,12 @@ public struct SafeOps {
         if parent == home.standardizedFileURL.path || parent == home.resolvingSymlinksInPath().path {
             return true
         }
-        if (parent as NSString).deletingLastPathComponent.hasSuffix("/.Trashes") {
+        if parent.hasSuffix("/.Trashes/\(getuid())") {
             return true
         }
         #if DEBUG
-            if let stand = standInTrash()?.standardizedFileURL.path, parent.hasPrefix(stand + "/") {
+            let container = (parent as NSString).deletingLastPathComponent
+            if container == standInTrash()?.standardizedFileURL.path {
                 return true
             }
         #endif
@@ -179,26 +186,28 @@ public struct SafeOps {
     }
 
     #if DEBUG
-    /// Where a test's trashed items go instead of the real Trash, which
-    /// `FileManager.trashItem` always means. Detected rather than configured,
-    /// so no test has to opt in, and compiled out of release builds.
-    nonisolated(unsafe) private static var standInTrashURL: URL?
-    private static let standInTrashLock = NSLock()
+        /// Where a test's trashed items go instead of the real Trash, which
+        /// `FileManager.trashItem` always means. Detected rather than configured,
+        /// so no test has to opt in, and compiled out of release builds.
+        nonisolated(unsafe) private static var standInTrashURL: URL?
+        private static let standInTrashLock = NSLock()
 
-    static func standInTrash() -> URL? {
-        guard NSClassFromString("XCTestCase") != nil else { return nil }
-        standInTrashLock.lock()
-        defer { standInTrashLock.unlock() }
-        if let existing = standInTrashURL { return existing }
-        let url = makeStandInTrash()
-        standInTrashURL = url
-        return url
-    }
+        internal static func standInTrash() -> URL? {
+            guard NSClassFromString("XCTestCase") != nil else { return nil }
+            standInTrashLock.lock()
+            defer { standInTrashLock.unlock() }
+            if let existing = standInTrashURL {
+                return existing
+            }
+            let url = makeStandInTrash()
+            standInTrashURL = url
+            return url
+        }
     #endif
 
     /// Whether a basename is safe as a file name in the isolation folder: it
     /// must not escape the folder or name the folder itself.
-    public static func isUsableTrashName(_ name: String) -> Bool {
+    static func isUsableTrashName(_ name: String) -> Bool {
         !name.isEmpty
             && name != "."
             && name != ".."
@@ -210,7 +219,7 @@ public struct SafeOps {
     /// verify the fingerprint, rename into an isolated folder on the same
     /// volume, then destroy it. There is no Trash copy afterwards, so the
     /// isolation matters even more.
-    public static func deleteItem(
+    static func deleteItem(
         targetPath: String,
         expectedDev: Int32,
         expectedIno: UInt64
@@ -219,7 +228,7 @@ public struct SafeOps {
         let fm = FileManager.default
 
         let isolationURL = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: targetURL, create: true)
-        defer { try? fm.removeItem(at: isolationURL) }
+        defer { _ = rmdir(isolationURL.path) }
 
         let destFd = open(isolationURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard destFd >= 0 else {
@@ -235,18 +244,22 @@ public struct SafeOps {
         // follow a link planted at the target.
         let isolatedURL = isolationURL.appendingPathComponent(destName)
         do {
+            try verifyTargetFingerprint(targetPath: isolatedURL.path, expectedDev: expectedDev,
+                                        expectedIno: expectedIno)
             try fm.removeItem(at: isolatedURL)
         } catch {
-            throw SafeOpsError.failedToUnlink(errno)
+            try putBackAfterFailure(isolatedURL, target: targetPath)
+            throw error
         }
     }
 
     /// Restores an item from the Trash to its original place, opening the
     /// destination's parent with `O_NOFOLLOW | O_DIRECTORY` and using `renameat`
     /// so a link cannot redirect it.
-    public static func restoreItem(
+    static func restoreItem(
         from sourcePath: String,
-        to destPath: String
+        to destPath: String,
+        expected: TargetFingerprint? = nil
     ) throws {
         let destURL = URL(fileURLWithPath: destPath)
         let parentURL = destURL.deletingLastPathComponent()
@@ -258,22 +271,21 @@ public struct SafeOps {
         defer { close(parentFd) }
         try verifyParentDescriptor(parentFd, expectedPath: parentURL.path)
         
-        // Ensure source exists and is what we think it is
-        if renameatx_np(AT_FDCWD, sourcePath, parentFd, destURL.lastPathComponent, UInt32(RENAME_EXCL)) != 0 {
-            let err = errno
-            if err == EEXIST {
-                // Something is already at the destination.
-                throw SafeOpsError.pathOccupied
-            }
-            if err == EXDEV {
-                throw SafeOpsError.crossDeviceLink
-            }
-            throw SafeOpsError.failedToRename(err)
+        var source = stat()
+        if expected == nil, lstat(sourcePath, &source) != 0 {
+            throw SafeOpsError.failedToStat(errno)
+        }
+        do {
+            try renameSecurely(targetPath: sourcePath, expectedDev: expected?.dev ?? source.st_dev,
+                               expectedIno: expected?.ino ?? source.st_ino, destFd: parentFd,
+                               destName: destURL.lastPathComponent)
+        } catch SafeOpsError.failedToRename(EEXIST) {
+            throw SafeOpsError.pathOccupied
         }
     }
     
     /// Returns the free space in bytes on the volume containing the given path.
-    public static func freeSpace(onPath path: String) throws -> Int64 {
+    static func freeSpace(onPath path: String) throws -> Int64 {
         let url = URL(fileURLWithPath: path)
         if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let capacity = values.volumeAvailableCapacityForImportantUsage {
@@ -304,8 +316,8 @@ public struct SafeOps {
         
         // `/private` is allowed only for paths under those standard roots.
         let isSystemPrivateSymlink = expectedPath.hasPrefix("/var/") || expectedPath == "/var" ||
-                                     expectedPath.hasPrefix("/tmp/") || expectedPath == "/tmp" ||
-                                     expectedPath.hasPrefix("/etc/") || expectedPath == "/etc"
+            expectedPath.hasPrefix("/tmp/") || expectedPath == "/tmp" ||
+            expectedPath.hasPrefix("/etc/") || expectedPath == "/etc"
         
         if isSystemPrivateSymlink {
             let prefixed = "/private" + expectedPath
@@ -356,3 +368,22 @@ public struct SafeOps {
         }
     }
 #endif
+
+extension SafeOps {
+    private static func moveToTrash(_ toTrash: URL) throws -> URL? {
+        let files = FileManager.default
+        #if DEBUG
+            if let stand = Self.standInTrash() {
+                // Its own name in a folder of its own, as the real Trash keeps it.
+                let slot = stand.appendingPathComponent(UUID().uuidString)
+                try files.createDirectory(at: slot, withIntermediateDirectories: true)
+                let landing = slot.appendingPathComponent(toTrash.lastPathComponent)
+                try files.moveItem(at: toTrash, to: landing)
+                return landing
+            }
+        #endif
+        var resultingURL: NSURL?
+        try files.trashItem(at: toTrash, resultingItemURL: &resultingURL)
+        return resultingURL as URL?
+    }
+}

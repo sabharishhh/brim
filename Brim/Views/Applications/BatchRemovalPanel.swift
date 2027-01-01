@@ -70,7 +70,8 @@ struct BatchRemovalPanel: View {
     private var outcome: String {
         let done = model.entries.filter {
             if case let .verified(result) = $0.removal.phase {
-                RemovalSummary(result: result, plan: $0.removal.plan, groups: $0.removal.reviewGroups).isDone
+                result.success && RemovalSummary(result: result, plan: $0.removal.plan,
+                                                 groups: $0.removal.reviewGroups).isDone
             } else {
                 false
             }
@@ -164,7 +165,7 @@ private struct BatchEntryRow: View {
                                 Text(command).font(.caption.monospaced()).selectableText()
                             }
                         }
-                        ForEach(removal.removalSteps, id: \.index) { step in
+                        ForEach(removal.reviewGroups.flatMap(\.steps), id: \.index) { step in
                             UninstallPlanRow(
                                 target: step.target, evidence: step.evidence, bytes: step.expectedBytes,
                                 disposition: step.effectiveDisposition, kind: step.kind, tier: step.tier
@@ -192,6 +193,9 @@ private struct BatchEntryRow: View {
             // The same reading as the result itself: what went leads, and
             // what Brim never had reason to check is not news.
             let summary = RemovalSummary(result: result, plan: removal.plan, groups: removal.reviewGroups)
+            if summary.isDone, !result.success {
+                return "Removed with issues"
+            }
             return summary.isDone ? summary.subline : summary.headline
         case .appliedButUnverified: return "Removed, not checked"
         case let .failed(why): return why
@@ -202,7 +206,7 @@ private struct BatchEntryRow: View {
         switch removal.phase {
         case .failed, .appliedButUnverified: true
         case let .verified(result):
-            !RemovalSummary(result: result, plan: removal.plan, groups: removal.reviewGroups).isDone
+            !result.success || !RemovalSummary(result: result, plan: removal.plan, groups: removal.reviewGroups).isDone
         default: false
         }
     }

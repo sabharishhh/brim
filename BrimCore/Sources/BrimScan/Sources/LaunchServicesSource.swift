@@ -16,8 +16,7 @@ public struct LaunchServicesSource: EvidenceSource {
         let boundary = root.rootURL.resolvingSymlinksInPath().standardizedFileURL.path
         for bundleID in identity.searchBundleIdentifiers {
             guard bundleID == identity.bundleID else { continue }
-            guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
-                      Bundle(url: appURL)?.bundleIdentifier == bundleID else { continue }
+            guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { continue }
                 // Verify it belongs to our root (relevant for tests mostly)
                 let path = appURL.resolvingSymlinksInPath().standardizedFileURL.path
                 let inRoot = boundary == "/" || path == boundary || path.hasPrefix(boundary + "/")

@@ -69,6 +69,31 @@ final class RemovalSummaryTests: XCTestCase {
         XCTAssertEqual(summary.revealable, ["/Users/me/Library/Logs/X"])
     }
 
+    func testUnconfirmedAppAndMissingFilesDoNotCountAsRemoved() {
+        let reviewed = plan
+        let result = VerificationResult(planId: reviewed.planId, expectedBytes: 0, recoveredBytes: 0,
+                                        success: false, completedStepIndices: [1])
+        let summary = RemovalSummary(result: result, plan: reviewed)
+        XCTAssertFalse(summary.isDone)
+        XCTAssertEqual(summary.headline, "Could not confirm removal of X")
+        XCTAssertEqual(summary.subline, "2 MB in the Trash")
+        XCTAssertEqual(summary.records, 0)
+        XCTAssertEqual(summary.went.count, 1)
+    }
+
+    func testUnreadableAppIsNeitherConfirmedRemovedNorStillPresent() {
+        let reviewed = plan
+        let report = RemovalReport(checkedGone: 0, registrationsChecked: [], declaredNone: [], keptByMacOS: [],
+                                   stillThere: 0, leftUnticked: [], unknownPaths: [app])
+        let result = VerificationResult(planId: reviewed.planId, expectedBytes: 0, recoveredBytes: 0,
+                                        success: false, report: report, completedStepIndices: [0])
+        let summary = RemovalSummary(result: result, plan: reviewed)
+        XCTAssertFalse(summary.isDone)
+        XCTAssertEqual(summary.headline, "Could not confirm removal of X")
+        XCTAssertTrue(summary.went.isEmpty)
+        XCTAssertTrue(result.removedPaths(from: [app]).isEmpty)
+    }
+
     func testAnAppThatDidNotMoveIsNotGone() {
         let result = VerificationResult(planId: plan.planId, expectedBytes: 0, recoveredBytes: 0, success: false,
                                         reason: "The app is open.", remainingPaths: [app],

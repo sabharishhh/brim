@@ -1,9 +1,6 @@
 import Foundation
 
-/// Preferences, which do not go away with the file. `cfprefsd` holds each
-/// domain in memory and writes the file back if the plist is unlinked while
-/// it still holds it. So the domain is cleared through the preferences API
-/// first, then the file goes to the Trash, which keeps the removal undoable.
+/// Recognize preferences files and refresh the current user's store after removal.
 public enum PreferenceDomains {
     /// Whether a path is a preferences file directly inside a `Preferences`
     /// folder, and its domain. A ByHost file's hardware UUID is stripped.
@@ -37,59 +34,48 @@ public enum PreferenceDomains {
             && candidate.allSatisfy(\.isHexDigit)
     }
 
-    /// Tells `cfprefsd` to forget a domain, so it stops writing the file back.
-    /// Deletes nothing itself. Best effort: failing to clear a cache must never
-    /// abandon an uninstall, and the journal records it.
-    @discardableResult
-    public static func forget(_ domain: String) -> Bool {
-        guard isPlausibleDomain(domain) else { return false }
+    /// Refresh only the reviewed store, after its original file is safe.
+    /// A container or another folder named Preferences is a different store.
+    public static func refreshAfterRemoval(at path: String) -> Bool? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        guard let domain = userDomain(at: path, home: home) else { return nil }
+        guard lstatMissing(path) else { return false }
+        let host = path.contains("/Preferences/ByHost/") ? kCFPreferencesCurrentHost : kCFPreferencesAnyHost
         let application = domain as CFString
-
-        // Both host scopes: one domain to the app, two stores to the daemon.
-        var cleared = false
-        for host in [kCFPreferencesAnyHost, kCFPreferencesCurrentHost] {
-            let keys = CFPreferencesCopyKeyList(
-                application, kCFPreferencesCurrentUser, host
-            ) as? [CFString]
-            guard let keys, !keys.isEmpty else { continue }
-            CFPreferencesSetMultiple(
-                nil, keys as CFArray, application, kCFPreferencesCurrentUser, host
-            )
-            if CFPreferencesSynchronize(application, kCFPreferencesCurrentUser, host) {
-                cleared = true
-            }
-        }
-
-        // Nothing cached is success: there is no stale copy to write back.
-        return cleared || CFPreferencesCopyKeyList(
-            application, kCFPreferencesCurrentUser, kCFPreferencesAnyHost
-        ) == nil
+        guard CFPreferencesSynchronize(application, kCFPreferencesCurrentUser, host) else { return false }
+        let keys = CFPreferencesCopyKeyList(application, kCFPreferencesCurrentUser, host)
+        return keys.map { CFArrayGetCount($0) == 0 } ?? true
     }
 
-    /// A property list holding an empty dictionary: what `cfprefsd` writes for a
-    /// cleared domain. It holds no settings.
+    private static func lstatMissing(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) != 0 && errno == ENOENT
+    }
+
+    static func userDomain(at path: String, home: URL) -> String? {
+        let parent = (path as NSString).deletingLastPathComponent
+        let preferences = home.appendingPathComponent("Library/Preferences").path
+        guard parent == preferences || parent == preferences + "/ByHost",
+              let domain = domain(forPlistAt: path), isPlausibleDomain(domain)
+        else { return nil }
+        return domain
+    }
+
+    /// A preference daemon can recreate an empty dictionary. Never follow a
+    /// replacement link, block on a pipe, or load an entire large file.
     public static func isEmptyStub(atPath path: String) -> Bool {
-        guard let data = FileManager.default.contents(atPath: path), data.count <= 4096,
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > 0, info.st_size <= 4096 else { return false }
+        var data = Data(count: Int(info.st_size))
+        let count = data.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
+        guard count == data.count,
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         else { return false }
         return plist.isEmpty
-    }
-
-    /// Removes the empty copy `cfprefsd` writes back about nine seconds after a
-    /// domain is cleared and its file trashed. Only an empty dictionary is
-    /// removed; a file that comes back with settings is reported, not hidden.
-    public static func removeEmptyWriteBack(at paths: [String], within seconds: TimeInterval = 15) async {
-        var waiting = Set(paths)
-        let deadline = Date().addingTimeInterval(seconds)
-        while !waiting.isEmpty, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(500))
-            for path in waiting where FileManager.default.fileExists(atPath: path) {
-                if isEmptyStub(atPath: path) {
-                    try? FileManager.default.removeItem(atPath: path)
-                }
-                waiting.remove(path)
-            }
-        }
     }
 
     public static func isPlausibleDomain(_ domain: String) -> Bool {

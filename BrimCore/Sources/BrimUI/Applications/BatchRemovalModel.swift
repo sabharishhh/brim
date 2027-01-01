@@ -72,8 +72,12 @@ public final class BatchRemovalModel: ObservableObject {
         plannedCount = plans.count
         isRemoving = true
         for entry in plans {
+            guard !Task.isCancelled else { break }
             await entry.removal.authorize(requesterIdentity: requesterIdentity)
             processedCount += 1
+            if entry.removal.approvalCancelled {
+                break
+            }
         }
         isRemoving = false
         isFinished = true

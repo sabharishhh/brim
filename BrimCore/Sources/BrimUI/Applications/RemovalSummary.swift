@@ -44,7 +44,11 @@ public struct RemovalSummary: Sendable {
         let groups = groups.isEmpty ? plan.map(UninstallExecutionModel.grouped) ?? [] : groups
         let report = result.report
         let unknown = Set(report?.unknownPaths ?? [])
-        let isGone: (Step) -> Bool = { !result.remainingPaths.contains($0.target) && !unknown.contains($0.target) }
+        let completed: (Step) -> Bool = { result.completedStepIndices?.contains($0.index) ?? true }
+        let isGone: (Step) -> Bool = {
+            $0.kind.removesFile && completed($0)
+                && !result.remainingPaths.contains($0.target) && !unknown.contains($0.target)
+        }
         let goneSteps = groups.flatMap(\.steps).filter(isGone)
 
         went = groups.compactMap { group in
@@ -54,22 +58,28 @@ public struct RemovalSummary: Sendable {
         }
         let stillListed = report?.registrationObservations?.contains { !$0.remaining.isEmpty } == true
         records = stillListed ? 0 : (plan?.steps ?? []).filter {
-            [.unregisterLaunchServices, .unloadLaunchdJob].contains($0.kind)
+            completed($0) && [.unregisterLaunchServices, .unloadLaunchdJob].contains($0.kind)
         }.count
 
         let name = plan?.intent.subjectIdentity.name ?? ""
         let bundle = Self.bundleStep(in: plan)
         if let bundle, !name.isEmpty {
             isDone = isGone(bundle)
-            headline = isDone ? "\(name) is gone" : "\(name) is still here"
+            if isDone {
+                headline = "\(name) is gone"
+            } else if result.remainingPaths.contains(bundle.target), !unknown.contains(bundle.target) {
+                headline = "\(name) is still here"
+            } else {
+                headline = "Could not confirm removal of \(name)"
+            }
         } else {
             isDone = !goneSteps.isEmpty && result.remainingPaths.isEmpty
-            headline = goneSteps.isEmpty ? "Nothing was removed" : "Removed"
+            headline = goneSteps.isEmpty ? "No removal confirmed" : "Removed"
         }
         if isDone || !goneSteps.isEmpty {
             subline = Self.space(of: goneSteps)
         } else {
-            subline = result.reason?.components(separatedBy: "\n").first ?? "It could not be moved."
+            subline = result.reason?.components(separatedBy: "\n").first ?? "No files were confirmed moved or deleted."
         }
 
         let staying = Self.stayed(result: result, report: report, unknown: unknown)

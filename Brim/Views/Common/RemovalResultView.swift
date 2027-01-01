@@ -63,7 +63,7 @@ struct RemovalResultView: View {
     private func status(_ summary: RemovalSummary) -> some View {
         let headline = result.toolCleanup?.headline ?? summary.headline
         let detail = result.toolCleanup?.detail ?? summary.subline
-        let done = result.toolCleanup == nil ? summary.isDone : result.success
+        let done = result.success && (result.toolCleanup != nil || summary.isDone)
         return HStack(alignment: .center, spacing: 14) {
             Image(systemName: done ? "checkmark" : "exclamationmark")
                 .font(.system(size: 24, weight: .semibold))

@@ -15,7 +15,7 @@ public struct AppBundleSource: EvidenceSource {
             if fm.fileExists(atPath: url.path) {
                 results.append(Evidence(
                     url: url,
-                    tier: Bundle(url: url)?.bundleIdentifier == identity.bundleID
+                    tier: CapabilitySearchScanner.applicationIdentifier(at: url.path) == identity.bundleID
                         && identity.bundleID != nil ? .A : .C,
                     mechanism: "AppBundleSource",
                     humanSentence: "The application bundle itself"

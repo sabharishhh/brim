@@ -81,7 +81,7 @@ public struct SymlinkIntoBundleSource: EvidenceSource {
     public static func verifiedBundleLocations(for identity: Identity, in root: FileSystemRoot) -> [URL] {
         guard let bundleID = identity.bundleID else { return [] }
         return bundleLocations(for: identity, in: root).filter { url in
-            Bundle(url: url)?.bundleIdentifier == bundleID
+            CapabilitySearchScanner.applicationIdentifier(at: url.path) == bundleID
         }
     }
 

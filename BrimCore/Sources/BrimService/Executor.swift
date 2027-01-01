@@ -63,15 +63,6 @@ public actor Executor {
         // app can go.
         var blocksBundle = false
         var stoppedJobs = Set<String>()
-        var clearedPreferenceFiles: [String] = []
-        defer {
-            // Not awaited: `cfprefsd`'s empty copy arrives seconds after the removal.
-            if !clearedPreferenceFiles.isEmpty {
-                let files = clearedPreferenceFiles
-                Task.detached { await PreferenceDomains.removeEmptyWriteBack(at: files) }
-            }
-        }
-
         for step in sortedSteps {
             if blocksBundle {
                 if step.executionPhase == .appBundle {
@@ -108,6 +99,11 @@ public actor Executor {
                         blocksBundle = true
                         continue
                     }
+                    if let fingerprint = step.targetFingerprint {
+                        try SafeOps.verifyTargetFingerprint(
+                            targetPath: step.target, expectedDev: fingerprint.dev, expectedIno: fingerprint.ino
+                        )
+                    }
                     if let refusal = await privilegedRemover(step.target) {
                         journal.stepOutcomes[step.index] = "helper_refused: \(refusal)"
                         hasFailures = true
@@ -129,15 +125,6 @@ public actor Executor {
                         )
                     }
 
-                    // `cfprefsd` owns preferences, not the file: unlinked while it holds the
-                    // domain, it writes the file straight back. Told first, so the cache is
-                    // invalid before the file goes. Best effort, recorded either way.
-                    var preferenceDomainForgotten: Bool?
-                    if let domain = PreferenceDomains.domain(forPlistAt: step.target) {
-                        preferenceDomainForgotten = PreferenceDomains.forget(domain)
-                        clearedPreferenceFiles.append(step.target)
-                    }
-
                     switch step.effectiveDisposition {
                     case .trash:
                         let resultingURL = try SafeOps.trashItem(
@@ -155,7 +142,7 @@ public actor Executor {
                         // Permanent: no trashed URL is recorded, so undo has nothing to put back.
                         try SafeOps.deleteItem(targetPath: step.target, expectedDev: fp.dev, expectedIno: fp.ino)
                     }
-                    if preferenceDomainForgotten == false {
+                    if PreferenceDomains.refreshAfterRemoval(at: step.target) == false {
                         journal.stepOutcomes[step.index] =
                             "ok_but_preferences_may_return: the file is gone, and macOS's "
                                 + "preference daemon would not let go of the settings, so they "
@@ -278,6 +265,11 @@ public actor Executor {
                     hasFailures = true
                     blocksBundle = true
                 }
+            } catch let SafeOpsError.recoveryNeeded(path) {
+                let warning = SafeOpsError.recoveryNeeded(path).localizedDescription
+                journal.stepOutcomes[step.index] = "recovery_needed: \(warning)"
+                hasFailures = true
+                blocksBundle = true
             } catch let SafeOpsError.failedToRename(err) where err == EPERM,
                         let SafeOpsError.failedToUnlink(err) where err == EPERM {
                 journal.stepOutcomes[step.index] = "refusedByOS"
@@ -287,8 +279,8 @@ public actor Executor {
                 }
             } catch {
                 let nsErr = error as NSError
-                if (nsErr.domain == NSCocoaErrorDomain && nsErr.code == 513) || nsErr
-                    .code == EPERM || (nsErr.domain == NSPOSIXErrorDomain && nsErr.code == EPERM) {
+                if (nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileWriteNoPermissionError)
+                    || (nsErr.domain == NSPOSIXErrorDomain && nsErr.code == EPERM) {
                     journal.stepOutcomes[step.index] = "refusedByOS"
                     if !Self.isSupportFile(step) {
                         blocksBundle = true

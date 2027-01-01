@@ -19,6 +19,10 @@ public enum ArtifactLock: String, Codable, Equatable, Sendable {
     public static func on(path: String) -> ArtifactLock? {
         var info = stat()
         guard lstat(path, &info) == 0 else { return nil }
+        return lock(for: info)
+    }
+
+    static func lock(for info: stat) -> ArtifactLock? {
         if (info.st_flags & UInt32(SF_IMMUTABLE)) != 0 { return .system }
         if (info.st_flags & UInt32(UF_IMMUTABLE)) != 0 { return .user }
         return nil

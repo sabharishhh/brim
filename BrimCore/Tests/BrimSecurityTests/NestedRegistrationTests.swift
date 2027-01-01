@@ -131,6 +131,27 @@ struct ScopedNestedRegistrationTests {
         #expect(synthetic.coverage.absence == .byDesign)
     }
 
+    @Test func identityRefreshesWhenWrappedMetadataChanges() async throws {
+        let fixture = try ScopedRegistrationFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.folder) }
+        let outer = fixture.folder.appendingPathComponent("Mobile.app")
+        let inner = outer.appendingPathComponent("Wrapper/Mobile.app")
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: outer.appendingPathComponent("WrappedBundle").path,
+                                                   withDestinationPath: "Wrapper/Mobile.app")
+        let root = FileSystemRoot(rootURL: fixture.folder, userName: "tester")
+        let resolver = IdentityResolver(root: root)
+        for identifier in ["org.example.first", "org.example.replacement"] {
+            try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": identifier],
+                                               format: .xml, options: 0)
+                .write(to: inner.appendingPathComponent("Info.plist"), options: .atomic)
+            let identity = await resolver.resolve(bundleURL: outer)
+            #expect(identity.bundleID == identifier)
+            let evidence = try await AppBundleSource().evidence(for: identity, in: root)
+            #expect(evidence.first?.tier == .A)
+        }
+    }
+
     @Test func metadataLinksAndOversizedMetadataCannotNameAnApplication() throws {
         let fixture = try ScopedRegistrationFixture()
         defer { try? FileManager.default.removeItem(at: fixture.folder) }

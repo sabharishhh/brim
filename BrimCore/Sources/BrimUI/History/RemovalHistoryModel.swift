@@ -20,7 +20,7 @@ public struct RemovalRecord: Identifiable, Equatable, Sendable {
     }
 
     public var itemCount: Int {
-        plan.steps.count
+        plan.steps.count(where: \.kind.removesFile)
     }
 
     public var bytes: Int64 {

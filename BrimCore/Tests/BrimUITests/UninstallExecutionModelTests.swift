@@ -241,6 +241,19 @@ final class BatchRemovalModelTests: XCTestCase {
         XCTAssertFalse(model.isFinished)
     }
 
+    func testDecliningApprovalStopsTheRestOfTheBatch() async {
+        let plan = makePlan([step(0, kind: .trashPath, target: "/tmp/fixture")])
+        let stub = UninstallStub(plan: plan, approvalError: ApprovalError.declined)
+        let model = BatchRemovalModel()
+        await model.prepare([app("First", "org.example.first"), app("Next", "org.example.next")], service: stub)
+        await model.removeAll(requesterIdentity: "tester")
+        let counts = await stub.counts()
+        XCTAssertEqual(counts.approvals, 1)
+        XCTAssertEqual(counts.applies, 0)
+        XCTAssertEqual(model.processedCount, 1)
+        XCTAssertTrue(model.isFinished)
+    }
+
     func testEachAppIsItsOwnPlanAndAFailureStopsOnlyItself() async {
         let stub = BatchStub()
         let model = BatchRemovalModel()
