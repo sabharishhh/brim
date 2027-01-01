@@ -1799,10 +1799,10 @@ public actor BrimService: BrimServiceProtocol, ApprovalGranting {
             guard let plan = try? await planStore.load(planId: entry.planId),
                   plan.isReversible,
                   let journal = try? await journalStore.load(planId: entry.planId),
-                  journal.restoredAt == nil
+                  journal.restoredAt == nil,
+                  let saved = try? journal.trashItems(for: plan)
             else { continue }
 
-            guard let saved = try? journal.trashItems(for: plan) else { continue }
             if saved.isEmpty, !plan.steps.contains(where: {
                 Self.registrationCanBeRestored($0, plan: plan, journal: journal)
             }) {
